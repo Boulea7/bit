@@ -1,0 +1,134 @@
+# bit configuration example (~/.config/bit/config.yaml)
+# Supports ${ENV_VAR} expansion so secrets never need to be stored in plaintext.
+
+default_profile: native
+
+profiles:
+  # Built-in pure-Go BitTorrent engine (standalone, zero external daemon needed).
+  # Private (BEP 27) torrents are automatically blocked here to protect PT accounts.
+  native:
+    kind: native
+    url: http://127.0.0.1:19090
+    save_path: ~/Downloads/bit
+    data_dir: ~/.local/share/bit
+    description: Built-in native engine for public BT, Linux ISOs, and HTTP streaming
+
+  # PT-whitelisted primary qBittorrent (auto-detects v4 pause/resume vs v5 stop/start)
+  pt-qb:
+    kind: qbittorrent
+    url: http://127.0.0.1:8080
+    username: admin
+    password: ${QBITTORRENT_PASSWORD}
+    # token: ${QBITTORRENT_API_TOKEN} # Optional qBittorrent v5.2+ Bearer token
+    save_path: /data/downloads/pt
+    description: Primary PT-whitelisted qBittorrent instance
+
+  # PT-whitelisted NAS Transmission for long-term BDMV/BD ISO archival seeding
+  nas-tr:
+    kind: transmission
+    url: http://192.168.1.10:9091/transmission/rpc
+    username: transmission
+    password: ${TRANSMISSION_PASSWORD}
+    save_path: /volume1/pt/bdmv
+    description: Low-memory NAS Transmission for long-term Blu-ray seeding
+
+  # Optional seedbox Deluge for high-speed racing
+  # seedbox-deluge:
+  #   kind: deluge
+  #   url: https://seedbox.example.com/deluge/json
+  #   password: ${DELUGE_WEB_PASSWORD}
+
+  # Optional seedbox rTorrent XML-RPC
+  # seedbox-rt:
+  #   kind: rtorrent
+  #   url: https://seedbox.example.com/RPC2
+  #   username: user
+  #   password: ${RTORRENT_PASSWORD}
+
+  # Optional rqbit / aria2 (non-PT-whitelisted)
+  # local-rqbit:
+  #   kind: rqbit
+  #   url: http://127.0.0.1:3030
+  # local-aria2:
+  #   kind: aria2
+  #   url: http://127.0.0.1:6800/jsonrpc
+  #   token: ${ARIA2_RPC_SECRET}
+
+# Automatic multi-backend routing rules evaluated top-to-bottom when --profile is omitted.
+routing_rules:
+  - name: bdmv-to-nas
+    private: true
+    is_bdmv: true
+    target_profile: nas-tr
+    assign_category: bdmv
+    assign_tags: ["bdmv", "hr"]
+    preallocate: true
+
+  - name: large-pt-to-nas
+    private: true
+    min_size_bytes: 32212254720 # 30 GiB
+    target_profile: nas-tr
+    assign_category: archive
+
+  - name: default-pt-to-qb
+    private: true
+    target_profile: pt-qb
+    assign_category: pt
+
+# Aggregated search sources (Torznab / Prowlarr / Jackett / Public)
+indexers:
+  - name: prowlarr
+    type: prowlarr
+    url: http://127.0.0.1:9696
+    api_key: ${PROWLARR_API_KEY}
+    enabled: false
+    private: true
+
+  - name: jackett-pt
+    type: torznab
+    url: http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab/
+    api_key: ${JACKETT_API_KEY}
+    enabled: false
+    private: true
+
+  - name: torrentcsv
+    type: torrentcsv
+    url: https://torrents-csv.com/service/search
+    enabled: true
+    private: false
+
+  - name: nyaa
+    type: nyaa
+    url: https://nyaa.si/
+    enabled: true
+    private: false
+
+rss_feeds:
+  - name: pt-4k-free
+    url: ${PT_RSS_FEED_URL}
+    enabled: false
+
+rss_rules:
+  - name: 4k-remux-freeleech
+    enabled: true
+    feeds: ["pt-4k-free"]
+    must_contain: "2160p REMUX"
+    must_not_contain: "CAM TS"
+    freeleech_only: true
+    assigned_category: movies-4k
+    tags: ["rss", "free"]
+    target_profile: pt-qb
+
+daemon:
+  listen_addr: 127.0.0.1:19090
+  socket_path: ~/.local/share/bit/bitd.sock
+  state_dir: ~/.local/share/bit
+  download_dir: ~/Downloads/bit
+  torrent_port: 42069
+  rss_poll_minutes: 15
+
+safety:
+  enforce_pt_guard: true
+  redact_passkeys: true
+  require_delete_confirm: true
+  protected_tags: ["hr", "keep", "pt-perm"]

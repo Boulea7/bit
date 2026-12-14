@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "bit": {
+      "command": "bit",
+      "args": ["mcp", "--transport", "stdio"],
+      "env": {
+        "BIT_CONFIG": "~/.config/bit/config.yaml"
+      }
+    }
+  }
+}

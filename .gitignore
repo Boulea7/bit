@@ -1,0 +1,23 @@
+# Binaries
+/bit
+/bin/
+/dist/
+*.exe
+*.out
+
+# Test and coverage
+*.test
+coverage.out
+coverage.html
+
+# Local runtime state & secrets
+.bit/
+*.local.yaml
+config.local.yaml
+*.torrent
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
