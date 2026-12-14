@@ -546,6 +546,86 @@ impl Backend for TransmissionClient {
         Ok(())
     }
 
+    async fn edit_tracker(&self, hash: &str, orig_url: &str, new_url: &str) -> Result<()> {
+        let resp = self
+            .call(
+                "torrent-get",
+                json!({ "ids": [hash], "fields": ["trackers"] }),
+            )
+            .await?;
+        let id = resp
+            .pointer("/torrents/0/trackers")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter().find(|t| {
+                    let ann = t.get("announce").and_then(|s| s.as_str()).unwrap_or("");
+                    ann == orig_url || redact_url(ann) == orig_url
+                })
+            })
+            .and_then(|t| t.get("id").and_then(|i| i.as_i64()))
+            .ok_or_else(|| BitError::not_found("tracker", orig_url))?;
+        self.call(
+            "torrent-set",
+            json!({ "ids": [hash], "trackerReplace": [id, new_url] }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn remove_trackers(&self, hash: &str, urls: &[String]) -> Result<()> {
+        let resp = self
+            .call(
+                "torrent-get",
+                json!({ "ids": [hash], "fields": ["trackers"] }),
+            )
+            .await?;
+        let ids: Vec<i64> = resp
+            .pointer("/torrents/0/trackers")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|t| {
+                        let ann = t.get("announce").and_then(|s| s.as_str()).unwrap_or("");
+                        urls.iter().any(|u| u == ann || u == &redact_url(ann))
+                    })
+                    .filter_map(|t| t.get("id").and_then(|i| i.as_i64()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !ids.is_empty() {
+            self.call(
+                "torrent-set",
+                json!({ "ids": [hash], "trackerRemove": ids }),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn get_piece_states(&self, hash: &str) -> Result<Vec<u8>> {
+        let resp = self
+            .call(
+                "torrent-get",
+                json!({ "ids": [hash], "fields": ["pieces", "pieceCount"] }),
+            )
+            .await?;
+        let t = resp
+            .pointer("/torrents/0")
+            .ok_or_else(|| BitError::not_found("torrent", hash))?;
+        let count = t.get("pieceCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let b64 = t.get("pieces").and_then(|v| v.as_str()).unwrap_or("");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap_or_default();
+        let mut states = Vec::with_capacity(count);
+        for i in 0..count {
+            let byte = bytes.get(i / 8).copied().unwrap_or(0);
+            let have = (byte & (0x80 >> (i % 8))) != 0;
+            states.push(if have { 2 } else { 0 });
+        }
+        Ok(states)
+    }
+
     async fn get_peers(&self, hash: &str) -> Result<Vec<Peer>> {
         let resp = self
             .call("torrent-get", json!({ "ids": [hash], "fields": ["peers"] }))
@@ -616,6 +696,10 @@ impl Backend for TransmissionClient {
         )
         .await?;
         Ok(())
+    }
+
+    async fn rename_folder(&self, hash: &str, old_path: &str, new_path: &str) -> Result<()> {
+        self.rename_file(hash, old_path, new_path).await
     }
 
     async fn set_queue_priority(&self, hashes: &[String], action: QueueAction) -> Result<()> {

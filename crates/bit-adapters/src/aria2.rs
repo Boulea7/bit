@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use bit_core::{
     AddOptions, AddResult, Backend, BackendKind, BitError, Capabilities, FilePriority,
-    GlobalLimitOptions, LimitOptions, ListFilter, PreferencesMap, Result, Torrent, TorrentFile,
-    TorrentState, Tracker, TransferStats,
+    GlobalLimitOptions, LimitOptions, ListFilter, Peer, PreferencesMap, QueueAction, Result,
+    Torrent, TorrentFile, TorrentState, Tracker, TransferStats,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -337,8 +337,108 @@ impl Backend for Aria2Client {
         Err(BitError::unsupported("aria2", "set_file_priority"))
     }
 
-    async fn get_trackers(&self, _hash: &str) -> Result<Vec<Tracker>> {
-        Ok(Vec::new())
+    async fn get_trackers(&self, hash: &str) -> Result<Vec<Tracker>> {
+        let gid = self.resolve_gid(hash).await;
+        let st = self.call("aria2.tellStatus", vec![json!(gid)]).await?;
+        let mut out = Vec::new();
+        if let Some(tiers) = st
+            .pointer("/bittorrent/announceList")
+            .and_then(|v| v.as_array())
+        {
+            for (tier_idx, tier) in tiers.iter().enumerate() {
+                if let Some(urls) = tier.as_array() {
+                    for u in urls {
+                        if let Some(s) = u.as_str() {
+                            out.push(Tracker {
+                                url: bit_core::redact::redact_url(s),
+                                status: "working".into(),
+                                tier: tier_idx as i32,
+                                num_peers: 0,
+                                num_seeds: 0,
+                                num_leeches: 0,
+                                num_downloaded: 0,
+                                message: String::new(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_peers(&self, hash: &str) -> Result<Vec<Peer>> {
+        let gid = self.resolve_gid(hash).await;
+        let resp = self.call("aria2.getPeers", vec![json!(gid)]).await?;
+        Ok(resp
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| Peer {
+                address: p
+                    .get("ip")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default()
+                    .into(),
+                port: parse_u64(p.get("port")) as u16,
+                client: p
+                    .get("peerId")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default()
+                    .into(),
+                country: String::new(),
+                progress: if p.get("seeder").and_then(|s| s.as_str()) == Some("true") {
+                    1.0
+                } else {
+                    0.0
+                },
+                download_speed: parse_u64(p.get("downloadSpeed")),
+                upload_speed: parse_u64(p.get("uploadSpeed")),
+                downloaded: 0,
+                uploaded: 0,
+                flags: if p.get("peerChoking").and_then(|s| s.as_str()) == Some("true") {
+                    "C".into()
+                } else {
+                    "D".into()
+                },
+                connection: "TCP".into(),
+                relevance: 0.0,
+            })
+            .collect())
+    }
+
+    async fn get_piece_states(&self, hash: &str) -> Result<Vec<u8>> {
+        let gid = self.resolve_gid(hash).await;
+        let st = self.call("aria2.tellStatus", vec![json!(gid)]).await?;
+        let count = parse_u64(st.get("numPieces")) as usize;
+        let hex_bf = st.get("bitfield").and_then(|s| s.as_str()).unwrap_or("");
+        let bytes = hex::decode(hex_bf).unwrap_or_default();
+        let mut states = Vec::with_capacity(count);
+        for i in 0..count {
+            let byte = bytes.get(i / 8).copied().unwrap_or(0);
+            let have = (byte & (0x80 >> (i % 8))) != 0;
+            states.push(if have { 2 } else { 0 });
+        }
+        Ok(states)
+    }
+
+    async fn set_queue_priority(&self, hashes: &[String], action: QueueAction) -> Result<()> {
+        let (pos, how) = match action {
+            QueueAction::Top => (0, "POS_SET"),
+            QueueAction::Up => (-1, "POS_CUR"),
+            QueueAction::Down => (1, "POS_CUR"),
+            QueueAction::Bottom => (0, "POS_END"),
+        };
+        for h in hashes {
+            let gid = self.resolve_gid(h).await;
+            self.call(
+                "aria2.changePosition",
+                vec![json!(gid), json!(pos), json!(how)],
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn set_torrent_limits(&self, hashes: &[String], limits: &LimitOptions) -> Result<()> {

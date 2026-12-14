@@ -11,6 +11,8 @@ pub struct TorrentMetaRecord {
     pub category: String,
     pub tags: Vec<String>,
     pub save_path: String,
+    #[serde(default)]
+    pub download_path: String,
     pub private: bool,
     pub sequential: bool,
     pub first_last_prio: bool,
@@ -22,10 +24,22 @@ pub struct TorrentMetaRecord {
     pub upload_limit: i64,
     pub ratio_limit: f64,
     pub seeding_time_limit: i64,
+    #[serde(default)]
+    pub inactive_seeding_time_limit: i64,
     pub added_at: i64,
     pub completed_at: i64,
     pub comment: String,
     pub extra_trackers: Vec<String>,
+    #[serde(default)]
+    pub removed_trackers: Vec<String>,
+    #[serde(default)]
+    pub edited_trackers: HashMap<String, String>,
+    #[serde(default)]
+    pub manual_peers: Vec<String>,
+    #[serde(default)]
+    pub file_renames: HashMap<String, String>,
+    #[serde(default)]
+    pub file_priorities: HashMap<usize, u8>,
     pub webseeds: Vec<String>,
 }
 

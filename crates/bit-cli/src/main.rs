@@ -93,7 +93,7 @@ async fn run(cli: Cli, out: &OutputOpts) -> Result<()> {
     let prof = cli.profile.as_deref();
 
     match cli.command {
-        Commands::Serve(args) => handle_serve(cfg, args).await,
+        Commands::Serve(args) => handle_serve(cfg, cli.config, args).await,
         Commands::Mcp(args) => handle_mcp(mgr, args).await,
         Commands::Status => {
             let profiles = mgr.doctor().await;
@@ -1069,7 +1069,11 @@ async fn run(cli: Cli, out: &OutputOpts) -> Result<()> {
     }
 }
 
-async fn handle_serve(mut cfg: Config, args: ServeArgs) -> Result<()> {
+async fn handle_serve(
+    mut cfg: Config,
+    config_path: Option<PathBuf>,
+    args: ServeArgs,
+) -> Result<()> {
     let listen = args
         .listen
         .unwrap_or_else(|| cfg.daemon.listen_addr.clone());
@@ -1085,14 +1089,14 @@ async fn handle_serve(mut cfg: Config, args: ServeArgs) -> Result<()> {
     cfg.daemon.download_dir = download_dir.display().to_string();
     cfg.daemon.state_dir = state_dir.display().to_string();
 
-    let mgr = Arc::new(RouterManager::new(cfg.clone()));
+    let mgr = Arc::new(RouterManager::new(cfg.clone()).with_config_path(config_path));
     let native = if args.no_native {
         None
     } else {
         let eng = Arc::new(
             NativeEngine::start(NativeEngineConfig {
                 profile_name: "native".into(),
-                state_dir,
+                state_dir: state_dir.clone(),
                 download_dir,
                 listen_port: torrent_port,
                 disable_dht: args.disable_dht,
@@ -1104,8 +1108,72 @@ async fn handle_serve(mut cfg: Config, args: ServeArgs) -> Result<()> {
             .await?,
         );
         mgr.register_backend("native", eng.clone());
+
+        // Background share-limit (ratio / seeding time) auto-stop monitor.
+        let limit_eng = eng.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                ticker.tick().await;
+                let _ = limit_eng.enforce_share_limits().await;
+            }
+        });
         Some(eng)
     };
+
+    // Background RSS rule poller when configured.
+    let rss_mgr = mgr.clone();
+    let rss_state_dir = state_dir.clone();
+    tokio::spawn(async move {
+        loop {
+            let cur = rss_mgr.config();
+            let mins = cur.daemon.rss_poll_minutes.max(1);
+            tokio::time::sleep(Duration::from_secs(mins * 60)).await;
+            let cur = rss_mgr.config();
+            if cur.rss_feeds.is_empty() || cur.rss_rules.is_empty() {
+                continue;
+            }
+            let mut rm = RssManager::new(rss_state_dir.join("rss_history.json"));
+            let m = rss_mgr.clone();
+            let _ = rm
+                .run_rules(&cur.rss_feeds, &cur.rss_rules, false, |rule, item| {
+                    let m = m.clone();
+                    async move {
+                        let src = if !item.magnet_uri.is_empty() {
+                            item.magnet_uri
+                        } else {
+                            item.torrent_url
+                        };
+                        m.add_torrent_smart(
+                            if rule.target_profile.is_empty() {
+                                None
+                            } else {
+                                Some(rule.target_profile.as_str())
+                            },
+                            AddOptions {
+                                source: Some(src),
+                                category: if rule.assigned_category.is_empty() {
+                                    None
+                                } else {
+                                    Some(rule.assigned_category)
+                                },
+                                tags: rule.tags,
+                                save_path: if rule.save_path.is_empty() {
+                                    None
+                                } else {
+                                    Some(rule.save_path)
+                                },
+                                paused: rule.add_paused,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                        Ok(())
+                    }
+                })
+                .await;
+        }
+    });
 
     let state = AppState {
         mgr: mgr.clone(),

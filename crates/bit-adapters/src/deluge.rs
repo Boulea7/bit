@@ -511,6 +511,62 @@ impl Backend for DelugeClient {
             .collect())
     }
 
+    async fn add_trackers(&self, hash: &str, urls: &[String]) -> Result<()> {
+        let v = self
+            .call("core.get_torrent_status", json!([hash, ["trackers"]]))
+            .await?;
+        let mut list = v
+            .get("trackers")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let next_tier = list.len();
+        for (offset, u) in urls.iter().enumerate() {
+            list.push(json!({ "url": u, "tier": next_tier + offset }));
+        }
+        self.call("core.set_torrent_trackers", json!([hash, list]))
+            .await?;
+        Ok(())
+    }
+
+    async fn edit_tracker(&self, hash: &str, orig_url: &str, new_url: &str) -> Result<()> {
+        let v = self
+            .call("core.get_torrent_status", json!([hash, ["trackers"]]))
+            .await?;
+        let mut list = v
+            .get("trackers")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for item in &mut list {
+            let cur = item.get("url").and_then(|s| s.as_str()).unwrap_or("");
+            if cur == orig_url || redact_url(cur) == orig_url {
+                item["url"] = json!(new_url);
+            }
+        }
+        self.call("core.set_torrent_trackers", json!([hash, list]))
+            .await?;
+        Ok(())
+    }
+
+    async fn remove_trackers(&self, hash: &str, urls: &[String]) -> Result<()> {
+        let v = self
+            .call("core.get_torrent_status", json!([hash, ["trackers"]]))
+            .await?;
+        let mut list = v
+            .get("trackers")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        list.retain(|item| {
+            let cur = item.get("url").and_then(|s| s.as_str()).unwrap_or("");
+            !urls.iter().any(|u| u == cur || u == &redact_url(cur))
+        });
+        self.call("core.set_torrent_trackers", json!([hash, list]))
+            .await?;
+        Ok(())
+    }
+
     async fn get_peers(&self, hash: &str) -> Result<Vec<Peer>> {
         let v = self
             .call("core.get_torrent_status", json!([hash, ["peers"]]))
@@ -553,6 +609,24 @@ impl Backend for DelugeClient {
 
     async fn set_location(&self, hashes: &[String], location: &str) -> Result<()> {
         self.call("core.move_storage", json!([hashes, location]))
+            .await?;
+        Ok(())
+    }
+
+    async fn rename_file(&self, hash: &str, old_path: &str, new_path: &str) -> Result<()> {
+        let files = self.get_files(hash).await?;
+        let idx = files
+            .iter()
+            .find(|f| f.path == old_path)
+            .map(|f| f.index)
+            .ok_or_else(|| BitError::not_found("file", old_path))?;
+        self.call("core.rename_files", json!([hash, [[idx, new_path]]]))
+            .await?;
+        Ok(())
+    }
+
+    async fn rename_folder(&self, hash: &str, old_path: &str, new_path: &str) -> Result<()> {
+        self.call("core.rename_folder", json!([hash, old_path, new_path]))
             .await?;
         Ok(())
     }

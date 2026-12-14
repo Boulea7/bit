@@ -1,10 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import {
   Activity,
   ArrowDown,
   ArrowUp,
+  ChevronsDown,
+  ChevronsUp,
   ChevronDown,
   ChevronUp,
+  Copy,
+  Download,
+  Edit3,
+  FolderInput,
   FolderOpen,
   Gauge,
   HardDrive,
@@ -21,21 +27,39 @@ import {
   Tag,
   Terminal,
   Trash2,
+  Upload,
+  Wifi,
   Wrench,
+  Zap,
 } from 'lucide-react'
-import { api } from './api'
+import { ApiError, api, getAuthToken } from './api'
+import { LogsView, ProfilesView, SettingsView } from './components/AdminViews'
 import { InspectorDrawer } from './components/InspectorDrawer'
-import { AddTorrentModal, DeleteConfirmModal } from './components/Modals'
-import { LogsView, ProfilesView, RssView, SearchView, SettingsView, ToolsView } from './components/Views'
+import {
+  AddTorrentModal,
+  AuthTokenModal,
+  DeleteConfirmModal,
+  fileToBase64,
+  QuickInputModal,
+  StreamPlayerModal,
+  type QuickPromptConfig,
+} from './components/Modals'
+import { RssView, SearchView, ToolsView } from './components/Views'
 import { formatBytes, formatEta, formatSpeed, stateBadgeColor } from './format'
-import type { Category, DeletePreview, ProfileHealth, Torrent, TorrentDetail } from './types'
+import type { Category, DeletePreview, ProfileHealth, RoutingRule, Torrent, TorrentDetail } from './types'
 
 type Page = 'transfers' | 'search' | 'rss' | 'tools' | 'profiles' | 'settings' | 'logs'
+
+interface ContextMenuState {
+  x: number
+  y: number
+  torrent: Torrent
+}
 
 export default function App() {
   const [page, setPage] = useState<Page>('transfers')
   const [profiles, setProfiles] = useState<ProfileHealth[]>([])
-  const [routingRules, setRoutingRules] = useState<Array<Record<string, unknown>>>([])
+  const [routingRules, setRoutingRules] = useState<RoutingRule[]>([])
   const [activeProfile, setActiveProfile] = useState<string>('all')
   const [stateFilter, setStateFilter] = useState<string>('all')
   const [catFilter, setCatFilter] = useState<string>('')
@@ -55,19 +79,34 @@ export default function App() {
   const [dlHistory, setDlHistory] = useState<number[]>(Array(24).fill(0))
   const [upHistory, setUpHistory] = useState<number[]>(Array(24).fill(0))
   const [globalStats, setGlobalStats] = useState({ dl: 0, up: 0, active: 0, total: 0 })
+  const [sseLive, setSseLive] = useState(false)
+  const [needsAuth, setNeedsAuth] = useState(false)
 
   const [showAdd, setShowAdd] = useState(false)
+  const [droppedFile, setDroppedFile] = useState<{ name: string; base64: string } | null>(null)
+  const [dragOver, setDragOver] = useState(false)
   const [deletePreview, setDeletePreview] = useState<DeletePreview | null>(null)
+  const [streamModal, setStreamModal] = useState<{ title: string; url: string } | null>(null)
+  const [quickPrompt, setQuickPrompt] = useState<QuickPromptConfig | null>(null)
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null)
   const [toast, setToast] = useState<{ msg: string; isErr?: boolean } | null>(null)
+
+  const filterInputRef = useRef<HTMLInputElement>(null)
 
   const showToast = useCallback((msg: string, isErr = false) => {
     setToast({ msg, isErr })
     setTimeout(() => setToast(null), 4000)
   }, [])
 
-  const refreshStatus = useCallback(async () => {
-    try {
-      const st = await api.status()
+  const applyStatusPayload = useCallback(
+    (st: {
+      total_download_speed?: number
+      total_upload_speed?: number
+      active_torrents?: number
+      total_torrents?: number
+      profiles?: ProfileHealth[]
+      routing_rules?: RoutingRule[]
+    }) => {
       setProfiles(st.profiles || [])
       setRoutingRules(st.routing_rules || [])
       setGlobalStats({
@@ -78,10 +117,19 @@ export default function App() {
       })
       setDlHistory((prev) => [...prev.slice(1), st.total_download_speed || 0])
       setUpHistory((prev) => [...prev.slice(1), st.total_upload_speed || 0])
-    } catch {
-      // Backend may be starting up
+    },
+    [],
+  )
+
+  const refreshStatus = useCallback(async () => {
+    try {
+      const st = await api.status()
+      setNeedsAuth(false)
+      applyStatusPayload(st)
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) setNeedsAuth(true)
     }
-  }, [])
+  }, [applyStatusPayload])
 
   const refreshTorrents = useCallback(async () => {
     try {
@@ -95,17 +143,18 @@ export default function App() {
         reverse: sortRev,
       })
       setTorrents(res.torrents || [])
-    } catch {
-      // ignore transient poll error
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) setNeedsAuth(true)
     }
   }, [activeProfile, stateFilter, catFilter, tagFilter, searchQuery, sortBy, sortRev])
 
+  const targetTaxProfile = activeProfile === 'all' ? profiles[0]?.name || 'native' : activeProfile
+
   const refreshTaxonomy = useCallback(async () => {
-    const p = activeProfile === 'all' ? profiles[0]?.name || 'native' : activeProfile
-    if (!p) return
-    api.listCategories(p).then(setCategories).catch(() => setCategories([]))
-    api.listTags(p).then(setTags).catch(() => setTags([]))
-  }, [activeProfile, profiles])
+    if (!targetTaxProfile) return
+    api.listCategories(targetTaxProfile).then(setCategories).catch(() => setCategories([]))
+    api.listTags(targetTaxProfile).then(setTags).catch(() => setTags([]))
+  }, [targetTaxProfile])
 
   const refreshDetail = useCallback(async () => {
     if (!inspected) return
@@ -119,15 +168,40 @@ export default function App() {
     }
   }, [inspected])
 
+  // Live SSE stream (when no custom auth token blocks EventSource headers), with graceful polling fallback.
   useEffect(() => {
     refreshStatus()
     refreshTorrents()
+
+    if (!getAuthToken() && typeof EventSource !== 'undefined') {
+      const es = new EventSource('/api/v1/events')
+      es.addEventListener('snapshot', (ev) => {
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data)
+          if (parsed?.status) {
+            setSseLive(true)
+            applyStatusPayload(parsed.status)
+          }
+        } catch {
+          // ignore malformed event
+        }
+      })
+      es.onerror = () => setSseLive(false)
+      const poll = setInterval(() => {
+        if (page === 'transfers') refreshTorrents()
+      }, 2500)
+      return () => {
+        es.close()
+        clearInterval(poll)
+      }
+    }
+
     const timer = setInterval(() => {
       refreshStatus()
       if (page === 'transfers') refreshTorrents()
-    }, 2000)
+    }, 2500)
     return () => clearInterval(timer)
-  }, [refreshStatus, refreshTorrents, page])
+  }, [refreshStatus, refreshTorrents, applyStatusPayload, page])
 
   useEffect(() => {
     refreshTaxonomy()
@@ -137,45 +211,107 @@ export default function App() {
     refreshDetail()
   }, [refreshDetail])
 
+  // Close context menu on any window click
+  useEffect(() => {
+    const close = () => setCtxMenu(null)
+    window.addEventListener('click', close)
+    return () => window.removeEventListener('click', close)
+  }, [])
+
   const selectedTorrents = useMemo(
     () => torrents.filter((t) => selected[`${t.profile}:${t.hash}`]),
     [torrents, selected],
   )
 
-  const batchOp = async (op: string, extra: Record<string, unknown> = {}) => {
-    if (selectedTorrents.length === 0) {
-      showToast('Select one or more torrents first', true)
-      return
-    }
-    const grouped: Record<string, string[]> = {}
-    for (const t of selectedTorrents) {
-      grouped[t.profile] = [...(grouped[t.profile] || []), t.hash]
-    }
-    try {
-      for (const [prof, hashes] of Object.entries(grouped)) {
-        await api.action(prof, { op, hashes, ...extra })
+  const batchOp = useCallback(
+    async (op: string, extra: Record<string, unknown> = {}, explicitTargets?: Torrent[]) => {
+      const targets = explicitTargets || selectedTorrents
+      if (targets.length === 0) {
+        showToast('Select one or more torrents first', true)
+        return
       }
-      showToast(`${op}: ${selectedTorrents.length} torrent(s)`)
-      refreshTorrents()
-      refreshDetail()
-    } catch (e) {
-      showToast((e as Error).message, true)
-    }
-  }
+      const grouped: Record<string, string[]> = {}
+      for (const t of targets) {
+        grouped[t.profile] = [...(grouped[t.profile] || []), t.hash]
+      }
+      try {
+        for (const [prof, hashes] of Object.entries(grouped)) {
+          await api.action(prof, { op, hashes, ...extra })
+        }
+        showToast(`${op}: ${targets.length} torrent(s)`)
+        refreshTorrents()
+        refreshDetail()
+      } catch (e) {
+        showToast((e as Error).message, true)
+      }
+    },
+    [selectedTorrents, showToast, refreshTorrents, refreshDetail],
+  )
 
-  const openDelete = async () => {
-    if (selectedTorrents.length === 0) {
-      showToast('Select one or more torrents to remove', true)
-      return
+  const openDelete = useCallback(
+    async (explicitTargets?: Torrent[]) => {
+      const targets = explicitTargets || selectedTorrents
+      if (targets.length === 0) {
+        showToast('Select one or more torrents to remove', true)
+        return
+      }
+      const prof = targets[0].profile
+      const hashes = targets.filter((t) => t.profile === prof).map((t) => t.hash)
+      try {
+        const prev = await api.previewDelete(prof, hashes, false)
+        setDeletePreview(prev)
+      } catch (e) {
+        showToast((e as Error).message, true)
+      }
+    },
+    [selectedTorrents, showToast],
+  )
+
+  // Global keyboard shortcuts (qBittorrent / VueTorrent ergonomics)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName
+      if (e.key === 'Escape') {
+        setCtxMenu(null)
+        setShowAdd(false)
+        setQuickPrompt(null)
+        setStreamModal(null)
+        setDeletePreview(null)
+        if (!showAdd && !quickPrompt && !deletePreview && !streamModal) {
+          setInspected(null)
+          setDetail(null)
+        }
+        return
+      }
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      if (e.key === '/' && page === 'transfers') {
+        e.preventDefault()
+        filterInputRef.current?.focus()
+      } else if (e.key === 'a' && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault()
+        setShowAdd(true)
+      } else if (e.key === ' ' && page === 'transfers' && selectedTorrents.length > 0) {
+        e.preventDefault()
+        const anyStopped = selectedTorrents.some((t) => t.state === 'paused' || t.state === 'stopped')
+        batchOp(anyStopped ? 'start' : 'stop')
+      } else if (e.key === 'Delete' && page === 'transfers' && selectedTorrents.length > 0) {
+        e.preventDefault()
+        openDelete()
+      }
     }
-    const prof = selectedTorrents[0].profile
-    const hashes = selectedTorrents.filter((t) => t.profile === prof).map((t) => t.hash)
-    try {
-      const prev = await api.previewDelete(prof, hashes, false)
-      setDeletePreview(prev)
-    } catch (e) {
-      showToast((e as Error).message, true)
-    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [page, selectedTorrents, batchOp, openDelete, showAdd, quickPrompt, deletePreview, streamModal])
+
+  // Global .torrent drag-and-drop handler
+  const onDropFile = async (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    setDragOver(false)
+    const file = Array.from(e.dataTransfer.files).find((f) => f.name.toLowerCase().endsWith('.torrent'))
+    if (!file) return
+    const b64 = await fileToBase64(file)
+    setDroppedFile({ name: file.name, base64: b64 })
+    setShowAdd(true)
   }
 
   const toggleSort = (col: string) => {
@@ -187,13 +323,45 @@ export default function App() {
   }
 
   const altSpeedActive = profiles.some((p) => p.stats?.alt_speed_enabled)
+  const totalDht = profiles.reduce((acc, p) => acc + (p.stats?.dht_nodes || 0), 0)
+  const primaryStats = profiles.find((p) => p.name === targetTaxProfile)?.stats || profiles.find((p) => p.stats)?.stats
+
+  const navItems = [
+    ['transfers', 'Transfers', HardDrive],
+    ['search', 'Search Hub', Search],
+    ['rss', 'RSS & Rules', Rss],
+    ['tools', 'PT / BD Tools', Wrench],
+    ['profiles', 'Profiles', Server],
+    ['settings', 'Settings', Settings],
+    ['logs', 'Logs', Terminal],
+  ] as const
 
   return (
-    <div className="h-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden">
+    <div
+      className="h-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden select-none"
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files')) {
+          e.preventDefault()
+          setDragOver(true)
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragOver(false)
+      }}
+      onDrop={onDropFile}
+    >
+      {/* Global Drag-Drop Overlay */}
+      {dragOver && (
+        <div className="fixed inset-0 z-50 bg-emerald-950/80 border-2 border-dashed border-emerald-400 backdrop-blur-sm flex flex-col items-center justify-center gap-3 pointer-events-none">
+          <Upload className="w-12 h-12 text-emerald-300" />
+          <div className="text-lg font-semibold text-emerald-100">Drop .torrent file to add with PT/BD Smart Routing</div>
+        </div>
+      )}
+
       {/* Top Bar */}
       <header className="h-12 px-4 border-b border-zinc-800 bg-zinc-900/90 flex items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 font-bold tracking-tight text-zinc-100">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2 font-bold tracking-tight text-zinc-100 shrink-0">
             <span className="w-6 h-6 rounded-md bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400 font-mono text-xs">
               bt
             </span>
@@ -202,17 +370,7 @@ export default function App() {
           </div>
 
           <div className="hidden md:flex items-center gap-1 ml-2 text-xs">
-            {(
-              [
-                ['transfers', 'Transfers', HardDrive],
-                ['search', 'Search Hub', Search],
-                ['rss', 'RSS & Rules', Rss],
-                ['tools', 'PT / BD Tools', Wrench],
-                ['profiles', 'Profiles', Server],
-                ['settings', 'Settings', Settings],
-                ['logs', 'Logs', Terminal],
-              ] as const
-            ).map(([id, label, Icon]) => (
+            {navItems.map(([id, label, Icon]) => (
               <button
                 key={id}
                 onClick={() => setPage(id)}
@@ -230,7 +388,7 @@ export default function App() {
         </div>
 
         {/* Live Telemetry */}
-        <div className="flex items-center gap-3 text-xs">
+        <div className="flex items-center gap-3 text-xs shrink-0">
           <Sparkline dl={dlHistory} up={upHistory} />
           <div className="flex items-center gap-3 font-mono">
             <span className="flex items-center gap-1 text-sky-400">
@@ -242,10 +400,9 @@ export default function App() {
           </div>
           <button
             onClick={async () => {
-              const p = activeProfile === 'all' ? profiles[0]?.name || 'native' : activeProfile
               try {
-                const res = await api.toggleAltSpeed(p)
-                showToast(`Alt-Speed on ${p}: ${res.alt_speed_enabled ? 'ON' : 'OFF'}`)
+                const res = await api.toggleAltSpeed(targetTaxProfile)
+                showToast(`Alt-Speed on ${targetTaxProfile}: ${res.alt_speed_enabled ? 'ON' : 'OFF'}`)
                 refreshStatus()
               } catch (e) {
                 showToast((e as Error).message, true)
@@ -269,9 +426,24 @@ export default function App() {
         </div>
       </header>
 
+      {/* Mobile Nav Strip */}
+      <nav className="flex md:hidden items-center gap-1 px-3 py-1.5 border-b border-zinc-800 bg-zinc-900/70 overflow-x-auto text-xs shrink-0">
+        {navItems.map(([id, label, Icon]) => (
+          <button
+            key={id}
+            onClick={() => setPage(id)}
+            className={`flex items-center gap-1 px-2 py-1 rounded whitespace-nowrap ${
+              page === id ? 'bg-emerald-500/20 text-emerald-300' : 'text-zinc-400'
+            }`}
+          >
+            <Icon className="w-3.5 h-3.5" />
+            {label}
+          </button>
+        ))}
+      </nav>
+
       {/* Main Content */}
       <div className="flex-1 flex min-h-0">
-        {/* Sidebar (on Transfers view) */}
         {page === 'transfers' && (
           <aside className="w-56 border-r border-zinc-800 bg-zinc-900/50 p-3 space-y-5 overflow-y-auto shrink-0 text-xs hidden sm:block">
             <div>
@@ -323,19 +495,30 @@ export default function App() {
               ))}
             </div>
 
+            {/* Categories CRUD */}
             <div>
               <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-zinc-500 font-semibold px-2 mb-1.5">
                 <span className="flex items-center gap-1">
                   <FolderOpen className="w-3 h-3" /> Categories
                 </span>
                 <button
-                  onClick={async () => {
-                    const name = prompt('New category name:')
-                    if (!name) return
-                    const p = activeProfile === 'all' ? profiles[0]?.name || 'native' : activeProfile
-                    await api.createCategory(p, name, '')
-                    refreshTaxonomy()
-                  }}
+                  onClick={() =>
+                    setQuickPrompt({
+                      title: `Create Category (${targetTaxProfile})`,
+                      fields: [
+                        { key: 'name', label: 'Category Name', placeholder: 'movies-4k' },
+                        { key: 'save_path', label: 'Save Path (optional)', placeholder: '/data/movies' },
+                      ],
+                      submitLabel: 'Create',
+                      onSubmit: async (v) => {
+                        if (!v.name?.trim()) return
+                        await api.createCategory(targetTaxProfile, v.name.trim(), v.save_path?.trim() || '')
+                        showToast(`Created category "${v.name.trim()}"`)
+                        refreshTaxonomy()
+                      },
+                    })
+                  }
+                  title="New Category"
                   className="hover:text-zinc-200"
                 >
                   <Plus className="w-3 h-3" />
@@ -348,31 +531,73 @@ export default function App() {
                 All Categories
               </button>
               {categories.map((c) => (
-                <button
+                <div
                   key={c.name}
-                  onClick={() => setCatFilter(c.name)}
-                  className={`w-full text-left px-2 py-1 rounded-md truncate ${
+                  className={`group flex items-center justify-between px-2 py-1 rounded-md ${
                     catFilter === c.name ? 'bg-emerald-500/15 text-emerald-300' : 'text-zinc-400 hover:bg-zinc-800/50'
                   }`}
                 >
-                  {c.name}
-                </button>
+                  <button onClick={() => setCatFilter(c.name)} className="truncate flex-1 text-left">
+                    {c.name}
+                  </button>
+                  <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
+                    <button
+                      onClick={() =>
+                        setQuickPrompt({
+                          title: `Edit Category "${c.name}"`,
+                          fields: [{ key: 'save_path', label: 'Save Path', initial: c.save_path }],
+                          submitLabel: 'Update',
+                          onSubmit: async (v) => {
+                            await api.editCategory(targetTaxProfile, c.name, v.save_path?.trim() || '')
+                            showToast(`Updated category "${c.name}"`)
+                            refreshTaxonomy()
+                          },
+                        })
+                      }
+                      className="p-0.5 hover:text-emerald-300"
+                      title="Edit Save Path"
+                    >
+                      <Edit3 className="w-3 h-3" />
+                    </button>
+                    <button
+                      onClick={async () => {
+                        await api.removeCategories(targetTaxProfile, [c.name])
+                        if (catFilter === c.name) setCatFilter('')
+                        showToast(`Removed category "${c.name}"`)
+                        refreshTaxonomy()
+                      }}
+                      className="p-0.5 hover:text-rose-400"
+                      title="Remove Category"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
               ))}
             </div>
 
+            {/* Tags CRUD */}
             <div>
               <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-zinc-500 font-semibold px-2 mb-1.5">
                 <span className="flex items-center gap-1">
                   <Tag className="w-3 h-3" /> Tags
                 </span>
                 <button
-                  onClick={async () => {
-                    const name = prompt('New tag:')
-                    if (!name) return
-                    const p = activeProfile === 'all' ? profiles[0]?.name || 'native' : activeProfile
-                    await api.createTags(p, [name])
-                    refreshTaxonomy()
-                  }}
+                  onClick={() =>
+                    setQuickPrompt({
+                      title: `Create Tags (${targetTaxProfile})`,
+                      fields: [{ key: 'tags', label: 'Tag(s) (comma-separated)', placeholder: 'hr, 4k, keep' }],
+                      submitLabel: 'Create',
+                      onSubmit: async (v) => {
+                        const list = (v.tags || '').split(',').map((s) => s.trim()).filter(Boolean)
+                        if (list.length === 0) return
+                        await api.createTags(targetTaxProfile, list)
+                        showToast(`Created tag(s): ${list.join(', ')}`)
+                        refreshTaxonomy()
+                      },
+                    })
+                  }
+                  title="New Tag"
                   className="hover:text-zinc-200"
                 >
                   <Plus className="w-3 h-3" />
@@ -380,17 +605,28 @@ export default function App() {
               </div>
               <div className="flex flex-wrap gap-1 px-1">
                 {tags.map((t) => (
-                  <button
+                  <span
                     key={t}
-                    onClick={() => setTagFilter(tagFilter === t ? '' : t)}
-                    className={`px-2 py-0.5 rounded border text-[11px] ${
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] ${
                       tagFilter === t
                         ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
                         : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
                     }`}
                   >
-                    #{t}
-                  </button>
+                    <button onClick={() => setTagFilter(tagFilter === t ? '' : t)}>#{t}</button>
+                    <button
+                      onClick={async () => {
+                        await api.deleteTags(targetTaxProfile, [t])
+                        if (tagFilter === t) setTagFilter('')
+                        showToast(`Deleted tag #${t}`)
+                        refreshTaxonomy()
+                      }}
+                      title="Delete Tag"
+                      className="text-zinc-600 hover:text-rose-400"
+                    >
+                      ×
+                    </button>
+                  </span>
                 ))}
               </div>
             </div>
@@ -402,9 +638,13 @@ export default function App() {
           <main className="flex-1 flex flex-col min-w-0">
             {/* Action Toolbar */}
             <div className="px-4 py-2 border-b border-zinc-800 bg-zinc-900/40 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1">
                 <button
-                  onClick={() => setShowAdd(true)}
+                  onClick={() => {
+                    setDroppedFile(null)
+                    setShowAdd(true)
+                  }}
+                  title="Add Torrent (Shortcut: a)"
                   className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
                 >
                   <Plus className="w-3.5 h-3.5" /> Add
@@ -414,15 +654,56 @@ export default function App() {
                 <ToolBtn icon={Pause} label="Stop" onClick={() => batchOp('stop')} />
                 <ToolBtn icon={RefreshCw} label="Recheck" onClick={() => batchOp('recheck')} />
                 <ToolBtn icon={Radio} label="Reannounce" onClick={() => batchOp('reannounce')} />
-                <ToolBtn icon={ChevronUp} label="Queue Up" onClick={() => batchOp('queue', { queue: 'up' })} />
-                <ToolBtn icon={ChevronDown} label="Queue Down" onClick={() => batchOp('queue', { queue: 'down' })} />
-                <ToolBtn icon={Trash2} label="Remove" danger onClick={openDelete} />
+                <div className="h-4 w-px bg-zinc-800 mx-0.5" />
+                <ToolBtn icon={ChevronsUp} label="Top" onClick={() => batchOp('queue', { queue: 'top' })} />
+                <ToolBtn icon={ChevronUp} label="Up" onClick={() => batchOp('queue', { queue: 'up' })} />
+                <ToolBtn icon={ChevronDown} label="Down" onClick={() => batchOp('queue', { queue: 'down' })} />
+                <ToolBtn icon={ChevronsDown} label="Bottom" onClick={() => batchOp('queue', { queue: 'bottom' })} />
+                <div className="h-4 w-px bg-zinc-800 mx-0.5" />
+                {selectedTorrents.length > 0 && (
+                  <>
+                    <select
+                      defaultValue=""
+                      onChange={(e) => {
+                        if (e.target.value !== '__none__') {
+                          batchOp('set_category', { category: e.target.value })
+                          e.target.value = '__none__'
+                        }
+                      }}
+                      className="bg-zinc-950 border border-zinc-800 rounded-lg px-2 py-1 text-zinc-300"
+                    >
+                      <option value="__none__">Set Category...</option>
+                      <option value="">(Clear Category)</option>
+                      {categories.map((c) => (
+                        <option key={c.name} value={c.name}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                    <ToolBtn
+                      icon={Tag}
+                      label="Add Tag"
+                      onClick={() =>
+                        setQuickPrompt({
+                          title: `Add Tag(s) to ${selectedTorrents.length} Torrent(s)`,
+                          fields: [{ key: 'tags', label: 'Tags (comma-separated)', placeholder: 'hr, keep' }],
+                          onSubmit: async (v) => {
+                            const list = (v.tags || '').split(',').map((s) => s.trim()).filter(Boolean)
+                            if (list.length > 0) await batchOp('add_tags', { tags: list })
+                          },
+                        })
+                      }
+                    />
+                  </>
+                )}
+                <ToolBtn icon={Trash2} label="Remove" danger onClick={() => openDelete()} />
               </div>
               <div className="flex items-center gap-2">
                 <input
+                  ref={filterInputRef}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Filter torrents..."
+                  placeholder="Filter torrents... (press /)"
                   className="w-52 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1 text-xs focus:outline-none focus:border-emerald-500"
                 />
                 <button
@@ -477,6 +758,10 @@ export default function App() {
                       <tr
                         key={key}
                         onClick={() => setInspected({ profile: t.profile, hash: t.hash })}
+                        onContextMenu={(e) => {
+                          e.preventDefault()
+                          setCtxMenu({ x: e.clientX, y: e.clientY, torrent: t })
+                        }}
                         className={`border-b border-zinc-800/50 cursor-pointer transition ${
                           isInspected ? 'bg-emerald-500/10' : 'hover:bg-zinc-900/70'
                         }`}
@@ -496,6 +781,7 @@ export default function App() {
                                 PT
                               </span>
                             )}
+                            {t.force_start && <Zap className="w-3 h-3 text-amber-400 shrink-0" />}
                             <span className="truncate font-medium text-zinc-100" title={t.name}>
                               {t.name}
                             </span>
@@ -550,7 +836,8 @@ export default function App() {
                     <tr>
                       <td colSpan={11} className="py-16 text-center text-zinc-500">
                         <Activity className="w-6 h-6 mx-auto mb-2 opacity-40" />
-                        No torrents match the current filter. Click <strong>Add</strong> or open <strong>Search Hub</strong> to start.
+                        No torrents match the current filter. Drop a <code>.torrent</code> file anywhere, press{' '}
+                        <kbd className="px-1 py-0.5 rounded bg-zinc-800 text-zinc-300">a</kbd>, or open <strong>Search Hub</strong>.
                       </td>
                     </tr>
                   )}
@@ -567,10 +854,12 @@ export default function App() {
               }}
               onRefresh={refreshDetail}
               onToast={showToast}
+              onPlayStream={(title, url) => setStreamModal({ title, url })}
             />
           </main>
         ) : page === 'search' ? (
           <SearchView
+            profiles={profiles}
             onToast={showToast}
             onEnqueued={() => {
               setPage('transfers')
@@ -578,11 +867,11 @@ export default function App() {
             }}
           />
         ) : page === 'rss' ? (
-          <RssView onToast={showToast} />
+          <RssView profiles={profiles} onToast={showToast} />
         ) : page === 'tools' ? (
           <ToolsView onToast={showToast} />
         ) : page === 'profiles' ? (
-          <ProfilesView profiles={profiles} routingRules={routingRules} onRefresh={refreshStatus} />
+          <ProfilesView profiles={profiles} routingRules={routingRules} onRefresh={refreshStatus} onToast={showToast} />
         ) : page === 'settings' ? (
           <SettingsView profiles={profiles} activeProfile={activeProfile} onToast={showToast} />
         ) : (
@@ -590,10 +879,154 @@ export default function App() {
         )}
       </div>
 
+      {/* Classic qBittorrent Bottom Status Bar */}
+      <footer className="h-7 px-4 border-t border-zinc-800 bg-zinc-900/95 flex items-center justify-between gap-4 text-[11px] text-zinc-400 shrink-0 font-mono">
+        <div className="flex items-center gap-4 truncate">
+          <span className="flex items-center gap-1.5">
+            <Wifi className={`w-3 h-3 ${sseLive ? 'text-emerald-400' : 'text-sky-400'}`} />
+            {sseLive ? 'SSE Live' : 'Connected'}
+          </span>
+          <span>DHT: {totalDht} nodes</span>
+          {primaryStats && primaryStats.free_space_bytes > 0 && (
+            <span>Free: {formatBytes(primaryStats.free_space_bytes)}</span>
+          )}
+          <span className="hidden sm:inline">
+            Active: {globalStats.active} / {globalStats.total}
+          </span>
+        </div>
+        <div className="flex items-center gap-4 shrink-0">
+          <button
+            onClick={() =>
+              setQuickPrompt({
+                title: `Global Speed Limits (${targetTaxProfile})`,
+                fields: [
+                  {
+                    key: 'dl',
+                    label: 'Download Limit (B/s, 0 = unlimited)',
+                    initial: String(primaryStats?.download_limit ?? 0),
+                  },
+                  {
+                    key: 'up',
+                    label: 'Upload Limit (B/s, 0 = unlimited)',
+                    initial: String(primaryStats?.upload_limit ?? 0),
+                  },
+                ],
+                submitLabel: 'Apply',
+                onSubmit: async (v) => {
+                  await api.setGlobalLimits(targetTaxProfile, Number(v.dl) || 0, Number(v.up) || 0)
+                  showToast(`Updated global speed limits on ${targetTaxProfile}`)
+                  refreshStatus()
+                },
+              })
+            }
+            className="hover:text-zinc-100 transition flex items-center gap-3"
+            title="Click to configure global speed limits"
+          >
+            <span className="text-sky-400">
+              ↓ {formatSpeed(globalStats.dl)}
+              {primaryStats && primaryStats.download_limit > 0 ? ` [${formatSpeed(primaryStats.download_limit)}]` : ''}
+            </span>
+            <span className="text-emerald-400">
+              ↑ {formatSpeed(globalStats.up)}
+              {primaryStats && primaryStats.upload_limit > 0 ? ` [${formatSpeed(primaryStats.upload_limit)}]` : ''}
+            </span>
+          </button>
+          <span className={altSpeedActive ? 'text-amber-300 font-semibold' : 'text-zinc-500'}>
+            {altSpeedActive ? 'ALT-LIMIT' : 'NORMAL'}
+          </span>
+        </div>
+      </footer>
+
+      {/* Classic qBittorrent Right-Click Context Menu */}
+      {ctxMenu && (
+        <div
+          style={{ left: Math.min(ctxMenu.x, window.innerWidth - 210), top: Math.min(ctxMenu.y, window.innerHeight - 360) }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 w-52 bg-zinc-900 border border-zinc-700 rounded-lg shadow-2xl py-1 text-xs text-zinc-200"
+        >
+          <CtxItem icon={Play} label="Start / Resume" onClick={() => { batchOp('start', {}, [ctxMenu.torrent]); setCtxMenu(null) }} />
+          <CtxItem icon={Zap} label="Toggle Force Start" onClick={() => { batchOp('flags', { flags: { force_start: !ctxMenu.torrent.force_start } }, [ctxMenu.torrent]); setCtxMenu(null) }} />
+          <CtxItem icon={Pause} label="Stop / Pause" onClick={() => { batchOp('stop', {}, [ctxMenu.torrent]); setCtxMenu(null) }} />
+          <div className="my-1 border-t border-zinc-800" />
+          <CtxItem icon={RefreshCw} label="Force Recheck" onClick={() => { batchOp('recheck', {}, [ctxMenu.torrent]); setCtxMenu(null) }} />
+          <CtxItem icon={Radio} label="Force Reannounce" onClick={() => { batchOp('reannounce', {}, [ctxMenu.torrent]); setCtxMenu(null) }} />
+          <CtxItem icon={ChevronsUp} label="Queue to Top" onClick={() => { batchOp('queue', { queue: 'top' }, [ctxMenu.torrent]); setCtxMenu(null) }} />
+          <CtxItem icon={ChevronsDown} label="Queue to Bottom" onClick={() => { batchOp('queue', { queue: 'bottom' }, [ctxMenu.torrent]); setCtxMenu(null) }} />
+          <div className="my-1 border-t border-zinc-800" />
+          <CtxItem
+            icon={FolderInput}
+            label="Set Location..."
+            onClick={() => {
+              const t = ctxMenu.torrent
+              setCtxMenu(null)
+              setQuickPrompt({
+                title: `Move "${t.name}"`,
+                fields: [{ key: 'loc', label: 'New Save Path', initial: t.save_path }],
+                submitLabel: 'Move',
+                onSubmit: async (v) => {
+                  if (v.loc?.trim()) await batchOp('location', { location: v.loc.trim() }, [t])
+                },
+              })
+            }}
+          />
+          <CtxItem
+            icon={Edit3}
+            label="Rename Torrent..."
+            onClick={() => {
+              const t = ctxMenu.torrent
+              setCtxMenu(null)
+              setQuickPrompt({
+                title: 'Rename Torrent',
+                fields: [{ key: 'name', label: 'Display Name', initial: t.name }],
+                submitLabel: 'Rename',
+                onSubmit: async (v) => {
+                  if (v.name?.trim()) {
+                    await api.action(t.profile, { op: 'rename', hash: t.hash, name: v.name.trim() })
+                    showToast('Renamed torrent')
+                    refreshTorrents()
+                  }
+                },
+              })
+            }}
+          />
+          <CtxItem
+            icon={Copy}
+            label="Copy InfoHash"
+            onClick={() => {
+              navigator.clipboard?.writeText(ctxMenu.torrent.hash)
+              showToast('Copied InfoHash')
+              setCtxMenu(null)
+            }}
+          />
+          <a
+            href={`/api/v1/export/${encodeURIComponent(ctxMenu.torrent.profile)}/${encodeURIComponent(ctxMenu.torrent.hash)}`}
+            onClick={() => setCtxMenu(null)}
+            className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-zinc-800"
+          >
+            <Download className="w-3.5 h-3.5 text-zinc-400" /> Export .torrent
+          </a>
+          <div className="my-1 border-t border-zinc-800" />
+          <CtxItem
+            icon={Trash2}
+            label="Remove..."
+            danger
+            onClick={() => {
+              const t = ctxMenu.torrent
+              setCtxMenu(null)
+              openDelete([t])
+            }}
+          />
+        </div>
+      )}
+
       {showAdd && (
         <AddTorrentModal
           profiles={profiles}
-          onClose={() => setShowAdd(false)}
+          initialFile={droppedFile}
+          onClose={() => {
+            setShowAdd(false)
+            setDroppedFile(null)
+          }}
           onAdded={() => {
             refreshTorrents()
             refreshStatus()
@@ -617,9 +1050,30 @@ export default function App() {
         />
       )}
 
+      {streamModal && (
+        <StreamPlayerModal
+          title={streamModal.title}
+          url={streamModal.url}
+          onClose={() => setStreamModal(null)}
+          onToast={showToast}
+        />
+      )}
+
+      {quickPrompt && <QuickInputModal config={quickPrompt} onClose={() => setQuickPrompt(null)} />}
+
+      {needsAuth && (
+        <AuthTokenModal
+          onSaved={() => {
+            setNeedsAuth(false)
+            refreshStatus()
+            refreshTorrents()
+          }}
+        />
+      )}
+
       {toast && (
         <div
-          className={`fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-lg border text-xs shadow-xl ${
+          className={`fixed bottom-10 right-4 z-50 px-4 py-2.5 rounded-lg border text-xs shadow-xl ${
             toast.isErr
               ? 'bg-rose-950/95 border-rose-500/40 text-rose-200'
               : 'bg-zinc-900/95 border-emerald-500/40 text-emerald-200'
@@ -629,6 +1083,30 @@ export default function App() {
         </div>
       )}
     </div>
+  )
+}
+
+function CtxItem({
+  icon: Icon,
+  label,
+  danger,
+  onClick,
+}: {
+  icon: typeof Play
+  label: string
+  danger?: boolean
+  onClick: () => void
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className={`w-full flex items-center gap-2 px-3 py-1.5 text-left ${
+        danger ? 'text-rose-400 hover:bg-rose-500/15' : 'hover:bg-zinc-800'
+      }`}
+    >
+      <Icon className="w-3.5 h-3.5 opacity-80" />
+      {label}
+    </button>
   )
 }
 

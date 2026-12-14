@@ -312,6 +312,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bit-core",
+ "hex 0.4.3",
  "quick-xml 0.38.4",
  "reqwest",
  "serde",
@@ -386,6 +387,8 @@ dependencies = [
  "bit-core",
  "bytes",
  "chrono",
+ "hex 0.4.3",
+ "libc",
  "librqbit",
  "rand 0.9.5",
  "reqwest",
@@ -453,6 +456,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tower-http 0.7.1",
+ "url",
 ]
 
 [[package]]

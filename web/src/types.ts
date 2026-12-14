@@ -115,8 +115,120 @@ export interface TorrentDetail {
   trackers: Tracker[]
   peers: Peer[]
   piece_states: number[]
+  piece_hashes?: string[]
   webseeds: WebSeed[]
   stream_url?: string
+}
+
+export interface ProfileConfig {
+  kind: string
+  url?: string
+  username?: string
+  password?: string
+  token?: string
+  save_path?: string
+  data_dir?: string
+  pt_whitelisted?: boolean | null
+  timeout_sec?: number
+  insecure_tls?: boolean
+  description?: string
+}
+
+export interface RoutingRule {
+  name: string
+  private?: boolean | null
+  tracker_domains?: string[]
+  is_bdmv?: boolean | null
+  min_size_bytes?: number
+  category?: string
+  target_profile: string
+  save_path?: string
+  assign_category?: string
+  assign_tags?: string[]
+  preallocate?: boolean | null
+}
+
+export interface IndexerConfig {
+  name: string
+  type: string
+  url: string
+  api_key?: string
+  enabled: boolean
+  private: boolean
+}
+
+export interface RssFeed {
+  name: string
+  url: string
+  enabled: boolean
+  profile?: string
+  uid?: string
+}
+
+export interface RssRule {
+  name: string
+  enabled: boolean
+  feeds: string[]
+  must_contain: string
+  must_not_contain: string
+  use_regex: boolean
+  episode_filter: string
+  smart_filter: boolean
+  min_size_bytes: number
+  max_size_bytes: number
+  freeleech_only: boolean
+  assigned_category: string
+  tags: string[]
+  save_path: string
+  target_profile: string
+  add_paused: boolean
+  ignore_days: number
+}
+
+export interface BitConfig {
+  default_profile: string
+  profiles: Record<string, ProfileConfig>
+  routing_rules: RoutingRule[]
+  indexers: IndexerConfig[]
+  rss_feeds: RssFeed[]
+  rss_rules: RssRule[]
+  daemon: {
+    listen_addr: string
+    state_dir: string
+    download_dir: string
+    torrent_port: number
+    rss_poll_minutes: number
+  }
+  safety: {
+    enforce_pt_guard: boolean
+    redact_passkeys: boolean
+    require_delete_confirm: boolean
+    protected_tags: string[]
+  }
+}
+
+export interface TorrentMeta {
+  format: string
+  info_hash_v1: string
+  info_hash_v2?: string
+  name: string
+  private: boolean
+  source?: string
+  announce?: string
+  announce_list?: string[][]
+  url_list?: string[]
+  piece_length: number
+  piece_count: number
+  total_size: number
+  files: Array<{ path: string; length: number }>
+  file_count: number
+  comment?: string
+  created_by?: string
+  creation_date?: number
+  is_bdmv: boolean
+  is_bdiso: boolean
+  magnet_uri?: string
+  contains_passkey: boolean
 }
 
 export interface TransferStats {

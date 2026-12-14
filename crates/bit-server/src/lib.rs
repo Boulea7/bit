@@ -1,19 +1,21 @@
 mod qb_compat;
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
+use bit_core::config::{IndexerConfig, ProfileConfig, RoutingRule};
 use bit_core::ptguard;
 use bit_core::redact::redact_url;
 use bit_core::torrentmeta;
 use bit_core::{
     AddOptions, Backend, BitError, FilePriority, FlagOptions, GlobalLimitOptions, LimitOptions,
-    ListFilter, PreferencesMap, QueueAction,
+    ListFilter, PreferencesMap, QueueAction, RssFeed, RssRule,
 };
 use bit_discover::rss::RssManager;
 use bit_discover::search::{SearchAggregator, SearchOptions};
@@ -78,8 +80,30 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/search", post(handle_search))
         .route("/search/plugins/{profile}", get(handle_search_plugins))
+        .route(
+            "/search/plugins/{profile}/action",
+            post(handle_search_plugin_action),
+        )
         .route("/rss", get(handle_rss_list))
         .route("/rss/run", post(handle_rss_run))
+        .route("/rss/feeds", post(handle_upsert_rss_feed))
+        .route("/rss/feeds/{name}", delete(handle_delete_rss_feed))
+        .route("/rss/rules", post(handle_upsert_rss_rule))
+        .route("/rss/rules/{name}", delete(handle_delete_rss_rule))
+        .route("/rss/remote/{profile}", get(handle_remote_rss_list))
+        .route(
+            "/rss/remote/{profile}/action",
+            post(handle_remote_rss_action),
+        )
+        .route("/config", get(handle_get_config))
+        .route("/profiles", post(handle_upsert_profile))
+        .route("/profiles/default", post(handle_set_default_profile))
+        .route("/profiles/{name}", delete(handle_delete_profile))
+        .route("/routing-rules", post(handle_upsert_routing_rule))
+        .route("/routing-rules/{name}", delete(handle_delete_routing_rule))
+        .route("/indexers", post(handle_upsert_indexer))
+        .route("/indexers/{name}", delete(handle_delete_indexer))
+        .route("/meta/inspect", post(handle_meta_inspect))
         .route("/meta/audit", post(handle_meta_audit))
         .route("/meta/create", post(handle_meta_create))
         .route("/cross-seed/plan", get(handle_cross_seed_plan))
@@ -103,6 +127,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/native/torrents/{hash}/peers", get(handle_native_peers))
         .route("/native/torrents/{hash}/pieces", get(handle_native_pieces))
         .route(
+            "/native/torrents/{hash}/piece-hashes",
+            get(handle_native_piece_hashes),
+        )
+        .route(
             "/native/torrents/{hash}/webseeds",
             get(handle_native_webseeds),
         )
@@ -123,6 +151,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1", api_v1)
         .merge(qb_router)
         .merge(mcp_router)
+        .layer(middleware::from_fn_with_state(state, auth_middleware))
         .fallback(serve_embedded_web)
         .layer(
             CorsLayer::new()
@@ -130,6 +159,46 @@ pub fn build_router(state: AppState) -> Router {
                 .allow_methods(Any)
                 .allow_headers(Any),
         )
+}
+
+async fn auth_middleware(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    if st.auth_token.is_empty() {
+        return next.run(req).await;
+    }
+    let path = req.uri().path();
+    let protected = path.starts_with("/api/") || path == "/mcp";
+    let exempt =
+        path == "/api/v1/health" || path == "/api/v2/auth/login" || path == "/api/v2/auth/logout";
+    if !protected || exempt {
+        return next.run(req).await;
+    }
+    let headers = req.headers();
+    let bearer_ok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|t| t.trim() == st.auth_token)
+        .unwrap_or(false);
+    let hdr_ok = headers
+        .get("x-bit-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|t| t.trim() == st.auth_token)
+        .unwrap_or(false);
+    let cookie_ok = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(|c| {
+            c.split(';')
+                .any(|pair| pair.trim() == format!("SID={}", st.auth_token))
+        })
+        .unwrap_or(false);
+    if bearer_ok || hdr_ok || cookie_ok {
+        next.run(req).await
+    } else {
+        err_resp(BitError::auth_failed(
+            "authentication required (supply Bearer token, X-Bit-Token header, or /api/v2/auth/login cookie)",
+        ))
+    }
 }
 
 fn err_resp(err: BitError) -> Response {
@@ -231,6 +300,7 @@ async fn handle_torrent_detail(
     let trackers = b.get_trackers(&torrent.hash).await.unwrap_or_default();
     let peers = b.get_peers(&torrent.hash).await.unwrap_or_default();
     let piece_states = b.get_piece_states(&torrent.hash).await.unwrap_or_default();
+    let piece_hashes = b.get_piece_hashes(&torrent.hash).await.unwrap_or_default();
     let webseeds = b.get_webseeds(&torrent.hash).await.unwrap_or_default();
     let stream_url = b.stream_url(&torrent.hash, 0).await.ok();
     Json(json!({
@@ -240,6 +310,7 @@ async fn handle_torrent_detail(
         "trackers": trackers,
         "peers": peers,
         "piece_states": piece_states,
+        "piece_hashes": piece_hashes,
         "webseeds": webseeds,
         "stream_url": stream_url,
     }))
@@ -410,6 +481,13 @@ async fn execute_backend_action(b: &dyn Backend, body: &Value) -> bit_core::Resu
                 .unwrap_or_default();
             b.set_location(&hashes, loc).await?;
         }
+        "download_path" => {
+            let p = body
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            b.set_download_path(&hashes, p).await?;
+        }
         "rename" => {
             let name = body
                 .get("name")
@@ -492,6 +570,17 @@ async fn execute_backend_action(b: &dyn Backend, body: &Value) -> bit_core::Resu
         }
         "create_category" => {
             b.create_category(
+                body.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+                body.get("save_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            )
+            .await?;
+        }
+        "edit_category" => {
+            b.edit_category(
                 body.get("name")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default(),
@@ -773,6 +862,358 @@ async fn handle_search_plugins(
     }
 }
 
+async fn handle_search_plugin_action(
+    State(st): State<AppState>,
+    AxumPath(profile): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let b = match st.mgr.backend(Some(&profile)) {
+        Ok(b) => b,
+        Err(e) => return err_resp(e),
+    };
+    let op = body.get("op").and_then(|v| v.as_str()).unwrap_or_default();
+    let names: Vec<String> = body
+        .get("names")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let sources: Vec<String> = body
+        .get("sources")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let res = match op {
+        "install" => b.install_search_plugins(&sources).await,
+        "uninstall" => b.uninstall_search_plugins(&names).await,
+        "enable" => b.enable_search_plugins(&names, true).await,
+        "disable" => b.enable_search_plugins(&names, false).await,
+        "update" => b.update_search_plugins().await,
+        other => Err(BitError::invalid_input(format!(
+            "unknown search plugin op: {other}"
+        ))),
+    };
+    ok_or_err(res.map(|_| json!({ "ok": true })))
+}
+
+async fn handle_get_config(State(st): State<AppState>) -> Json<Value> {
+    let mut cfg = st.mgr.config();
+    for f in &mut cfg.rss_feeds {
+        f.url = redact_url(&f.url);
+    }
+    Json(serde_json::to_value(cfg).unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct UpsertProfileReq {
+    name: String,
+    #[serde(flatten)]
+    profile: ProfileConfig,
+}
+
+async fn handle_upsert_profile(
+    State(st): State<AppState>,
+    Json(req): Json<UpsertProfileReq>,
+) -> Response {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return err_resp(BitError::invalid_input("profile name is required"));
+    }
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                // Preserve existing secrets if the UI submitted blank password/token on edit.
+                let mut next = req.profile;
+                if let Some(prev) = cfg.profiles.get(&name) {
+                    if next.password.is_empty() {
+                        next.password = prev.password.clone();
+                    }
+                    if next.token.is_empty() {
+                        next.token = prev.token.clone();
+                    }
+                }
+                cfg.profiles.insert(name.clone(), next);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true, "name": name })),
+    )
+}
+
+async fn handle_delete_profile(
+    State(st): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if name == "native" {
+        return err_resp(BitError::invalid_input(
+            "cannot remove the built-in native profile",
+        ));
+    }
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.profiles.remove(&name);
+                if cfg.default_profile == name {
+                    cfg.default_profile = cfg
+                        .profiles
+                        .keys()
+                        .next()
+                        .cloned()
+                        .unwrap_or_else(|| "native".into());
+                }
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_set_default_profile(
+    State(st): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                if !cfg.profiles.contains_key(&name) {
+                    return Err(BitError::not_found("profile", &name));
+                }
+                cfg.default_profile = name.clone();
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true, "default_profile": name })),
+    )
+}
+
+async fn handle_upsert_routing_rule(
+    State(st): State<AppState>,
+    Json(rule): Json<RoutingRule>,
+) -> Response {
+    if rule.name.trim().is_empty() || rule.target_profile.trim().is_empty() {
+        return err_resp(BitError::invalid_input(
+            "routing rule name and target_profile are required",
+        ));
+    }
+    let name = rule.name.clone();
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.routing_rules.retain(|r| r.name != name);
+                cfg.routing_rules.push(rule);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_delete_routing_rule(
+    State(st): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.routing_rules.retain(|r| r.name != name);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_upsert_indexer(
+    State(st): State<AppState>,
+    Json(idx): Json<IndexerConfig>,
+) -> Response {
+    if idx.name.trim().is_empty() || idx.url.trim().is_empty() {
+        return err_resp(BitError::invalid_input("indexer name and url are required"));
+    }
+    let name = idx.name.clone();
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                let mut next = idx;
+                if let Some(prev) = cfg.indexers.iter().find(|i| i.name == name)
+                    && next.api_key.is_empty()
+                {
+                    next.api_key = prev.api_key.clone();
+                }
+                cfg.indexers.retain(|i| i.name != name);
+                cfg.indexers.push(next);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_delete_indexer(
+    State(st): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.indexers.retain(|i| i.name != name);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_upsert_rss_feed(State(st): State<AppState>, Json(feed): Json<RssFeed>) -> Response {
+    if feed.name.trim().is_empty() || feed.url.trim().is_empty() {
+        return err_resp(BitError::invalid_input("feed name and url are required"));
+    }
+    let name = feed.name.clone();
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.rss_feeds.retain(|f| f.name != name);
+                cfg.rss_feeds.push(feed);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_delete_rss_feed(
+    State(st): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.rss_feeds.retain(|f| f.name != name);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_upsert_rss_rule(State(st): State<AppState>, Json(rule): Json<RssRule>) -> Response {
+    if rule.name.trim().is_empty() {
+        return err_resp(BitError::invalid_input("rule name is required"));
+    }
+    let name = rule.name.clone();
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.rss_rules.retain(|r| r.name != name);
+                cfg.rss_rules.push(rule);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_delete_rss_rule(
+    State(st): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.rss_rules.retain(|r| r.name != name);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_remote_rss_list(
+    State(st): State<AppState>,
+    AxumPath(profile): AxumPath<String>,
+) -> Response {
+    let b = match st.mgr.backend(Some(&profile)) {
+        Ok(b) => b,
+        Err(e) => return err_resp(e),
+    };
+    let feeds = b.list_remote_rss_feeds().await;
+    let rules = b.list_remote_rss_rules().await;
+    match (feeds, rules) {
+        (Ok(f), Ok(r)) => Json(json!({ "feeds": f, "rules": r })).into_response(),
+        (Err(e), _) | (_, Err(e)) => err_resp(e),
+    }
+}
+
+async fn handle_remote_rss_action(
+    State(st): State<AppState>,
+    AxumPath(profile): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let b = match st.mgr.backend(Some(&profile)) {
+        Ok(b) => b,
+        Err(e) => return err_resp(e),
+    };
+    let op = body.get("op").and_then(|v| v.as_str()).unwrap_or_default();
+    let res = match op {
+        "add_feed" => {
+            b.add_remote_rss_feed(
+                body.get("url").and_then(|v| v.as_str()).unwrap_or_default(),
+                body.get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            )
+            .await
+        }
+        "remove_item" => {
+            b.remove_remote_rss_item(
+                body.get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            )
+            .await
+        }
+        "refresh" => {
+            b.refresh_remote_rss_item(
+                body.get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            )
+            .await
+        }
+        "set_rule" => match serde_json::from_value::<RssRule>(
+            body.get("rule").cloned().unwrap_or_else(|| json!({})),
+        ) {
+            Ok(r) => b.set_remote_rss_rule(&r).await,
+            Err(e) => Err(BitError::invalid_input(e.to_string())),
+        },
+        "remove_rule" => {
+            b.remove_remote_rss_rule(
+                body.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            )
+            .await
+        }
+        other => Err(BitError::invalid_input(format!(
+            "unknown remote rss op: {other}"
+        ))),
+    };
+    ok_or_err(res.map(|_| json!({ "ok": true })))
+}
+
+async fn handle_meta_inspect(Json(body): Json<Value>) -> Response {
+    if let Some(b64) = body.get("torrent_base64").and_then(|v| v.as_str())
+        && !b64.is_empty()
+    {
+        return match base64::engine::general_purpose::STANDARD.decode(b64) {
+            Ok(raw) => ok_or_err(torrentmeta::inspect_bytes(&raw).map(torrentmeta::redact_meta)),
+            Err(e) => err_resp(BitError::invalid_input(format!("invalid base64: {e}"))),
+        };
+    }
+    let target = body
+        .get("target")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if target.is_empty() {
+        return err_resp(BitError::invalid_input(
+            "target (magnet/path) or torrent_base64 is required",
+        ));
+    }
+    ok_or_err(torrentmeta::inspect_source(target).map(torrentmeta::redact_meta))
+}
+
 async fn handle_rss_list(State(st): State<AppState>) -> Json<Value> {
     let cfg = st.mgr.config();
     let feeds: Vec<_> = cfg
@@ -928,11 +1369,32 @@ fn async_stream_poll(
     mgr: Arc<RouterManager>,
 ) -> impl Stream<Item = std::result::Result<Event, Infallible>> {
     futures::stream::unfold(mgr, |m| async move {
+        let profiles = m.doctor().await;
+        let (mut dl, mut up, mut active, mut total) = (0u64, 0u64, 0usize, 0usize);
+        for p in &profiles {
+            if let Some(s) = &p.stats {
+                dl += s.download_speed;
+                up += s.upload_speed;
+                active += s.active_torrents;
+                total += s.total_torrents;
+            }
+        }
         let (items, _) = m
             .list_torrents(Some("all"), &ListFilter::default())
             .await
             .unwrap_or_default();
-        let data = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+        let payload = json!({
+            "status": {
+                "total_download_speed": dl,
+                "total_upload_speed": up,
+                "active_torrents": active,
+                "total_torrents": total,
+                "profiles": profiles,
+                "routing_rules": m.config().routing_rules,
+            },
+            "torrents": items,
+        });
+        let data = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
         tokio::time::sleep(Duration::from_secs(2)).await;
         Some((Ok(Event::default().event("snapshot").data(data)), m))
     })
@@ -1044,6 +1506,15 @@ async fn handle_native_pieces(
 ) -> Response {
     match native_or_err(&st) {
         Ok(e) => ok_or_err(e.get_piece_states(&h).await),
+        Err(e) => err_resp(e),
+    }
+}
+async fn handle_native_piece_hashes(
+    State(st): State<AppState>,
+    AxumPath(h): AxumPath<String>,
+) -> Response {
+    match native_or_err(&st) {
+        Ok(e) => ok_or_err(e.get_piece_hashes(&h).await),
         Err(e) => err_resp(e),
     }
 }
@@ -1238,7 +1709,7 @@ mod tests {
             .unwrap();
         assert!(html.contains("bit — Agent-Native BitTorrent Control Plane"));
 
-        // 2. Drop-in qBittorrent WebAPI v2 compat
+        // 2. Drop-in qBittorrent WebAPI v2 compat (version + sync/maindata + pieceHashes + rss + search)
         let qb_ver = http
             .get(format!("http://{addr}/api/v2/app/webapiVersion"))
             .send()
@@ -1248,6 +1719,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(qb_ver, "2.11.2");
+
+        let maindata: Value = http
+            .get(format!("http://{addr}/api/v2/sync/maindata?rid=0"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(maindata["rid"], json!(1));
+        assert!(maindata["torrents"][&meta.info_hash_v1].is_object());
+        assert!(maindata["server_state"]["connection_status"].is_string());
+
+        let piece_hashes: Vec<String> = http
+            .get(format!(
+                "http://{addr}/api/v2/torrents/pieceHashes?hash={}",
+                meta.info_hash_v1
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!piece_hashes.is_empty());
+
+        let plugins: Vec<Value> = http
+            .get(format!("http://{addr}/api/v2/search/plugins"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!plugins.is_empty());
+
+        // 2b. /api/v1/meta/inspect & /api/v1/config
+        let insp: Value = http
+            .post(format!("http://{addr}/api/v1/meta/inspect"))
+            .json(&json!({ "target": format!("magnet:?xt=urn:btih:{}&dn=Sample", meta.info_hash_v1) }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(insp["info_hash_v1"], json!(meta.info_hash_v1));
 
         // 3. Streamable HTTP MCP endpoint
         let mcp_res = http

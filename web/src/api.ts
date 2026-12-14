@@ -1,29 +1,74 @@
 import type {
   AuditReport,
+  BitConfig,
   Category,
   CrossSeedCandidate,
   DeletePreview,
+  IndexerConfig,
   LogEntry,
   PeerLogEntry,
+  ProfileConfig,
   ProfileHealth,
+  RoutingRule,
+  RssFeed,
+  RssRule,
   SearchPlugin,
   SearchResult,
   Torrent,
   TorrentDetail,
+  TorrentMeta,
   WhitelistEntry,
 } from './types'
 
+const TOKEN_KEY = 'bit_auth_token'
+
+export function getAuthToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+export function setAuthToken(tok: string): void {
+  try {
+    if (tok.trim()) localStorage.setItem(TOKEN_KEY, tok.trim())
+    else localStorage.removeItem(TOKEN_KEY)
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+export class ApiError extends Error {
+  status: number
+  code?: string
+  constructor(message: string, status: number, code?: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    ...init,
-  })
+  const token = getAuthToken()
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string>) || {}),
+  }
+  if (token) headers['Authorization'] = `Bearer ${token}`
+
+  const res = await fetch(url, { ...init, headers })
   const text = await res.text()
-  const data = text ? JSON.parse(text) : {}
+  let data: Record<string, unknown> = {}
+  try {
+    data = text ? JSON.parse(text) : {}
+  } catch {
+    data = { message: text }
+  }
   if (!res.ok) {
-    const msg = data?.message || data?.error || `HTTP ${res.status}`
-    const hint = data?.hint ? ` (${data.hint})` : ''
-    throw new Error(`${msg}${hint}`)
+    const msg = String(data?.message || data?.error || `HTTP ${res.status}`)
+    const hint = data?.hint ? ` (${String(data.hint)})` : ''
+    throw new ApiError(`${msg}${hint}`, res.status, data?.code ? String(data.code) : undefined)
   }
   return data as T
 }
@@ -36,7 +81,7 @@ export const api = {
       active_torrents: number
       total_torrents: number
       profiles: ProfileHealth[]
-      routing_rules: Array<Record<string, unknown>>
+      routing_rules: RoutingRule[]
     }>('/api/v1/status'),
 
   listTorrents: (params: Record<string, string | number | boolean | undefined>) => {
@@ -77,6 +122,8 @@ export const api = {
   listCategories: (profile: string) => req<Category[]>(`/api/v1/categories/${encodeURIComponent(profile)}`),
   createCategory: (profile: string, name: string, save_path: string) =>
     api.action(profile, { op: 'create_category', name, save_path }),
+  editCategory: (profile: string, name: string, save_path: string) =>
+    api.action(profile, { op: 'edit_category', name, save_path }),
   removeCategories: (profile: string, names: string[]) =>
     api.action(profile, { op: 'remove_categories', names }),
 
@@ -99,9 +146,10 @@ export const api = {
       body: JSON.stringify(prefs),
     }),
 
-  getLogs: (profile: string, limit = 100) =>
+  getLogs: (profile: string, limit = 150) =>
     req<{ main: LogEntry[]; peers: PeerLogEntry[] }>(`/api/v1/logs/${encodeURIComponent(profile)}?limit=${limit}`),
 
+  // Search & Plugins
   search: (payload: Record<string, unknown>) =>
     req<{ query: string; total: number; results: SearchResult[]; errors?: Record<string, string> }>('/api/v1/search', {
       method: 'POST',
@@ -111,30 +159,64 @@ export const api = {
   listSearchPlugins: (profile: string) =>
     req<SearchPlugin[]>(`/api/v1/search/plugins/${encodeURIComponent(profile)}`),
 
-  listRss: () =>
-    req<{ feeds: Array<Record<string, unknown>>; rules: Array<Record<string, unknown>> }>('/api/v1/rss'),
+  searchPluginAction: (profile: string, payload: Record<string, unknown>) =>
+    req<{ ok: boolean }>(`/api/v1/search/plugins/${encodeURIComponent(profile)}/action`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
+  // RSS (Local + Remote qBittorrent)
+  listRss: () => req<{ feeds: RssFeed[]; rules: RssRule[] }>('/api/v1/rss'),
   runRss: (dry_run: boolean) =>
     req<Array<Record<string, unknown>>>('/api/v1/rss/run', {
       method: 'POST',
       body: JSON.stringify({ dry_run }),
     }),
-
-  metaAudit: (target: string) =>
-    req<AuditReport>('/api/v1/meta/audit', {
-      method: 'POST',
-      body: JSON.stringify({ target }),
-    }),
-
-  metaCreate: (payload: Record<string, unknown>) =>
-    req<{ output_path: string; meta: Record<string, unknown> }>('/api/v1/meta/create', {
+  upsertRssFeed: (feed: RssFeed) =>
+    req<{ ok: boolean }>('/api/v1/rss/feeds', { method: 'POST', body: JSON.stringify(feed) }),
+  deleteRssFeed: (name: string) =>
+    req<{ ok: boolean }>(`/api/v1/rss/feeds/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  upsertRssRule: (rule: RssRule) =>
+    req<{ ok: boolean }>('/api/v1/rss/rules', { method: 'POST', body: JSON.stringify(rule) }),
+  deleteRssRule: (name: string) =>
+    req<{ ok: boolean }>(`/api/v1/rss/rules/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  listRemoteRss: (profile: string) =>
+    req<{ feeds: RssFeed[]; rules: RssRule[] }>(`/api/v1/rss/remote/${encodeURIComponent(profile)}`),
+  remoteRssAction: (profile: string, payload: Record<string, unknown>) =>
+    req<{ ok: boolean }>(`/api/v1/rss/remote/${encodeURIComponent(profile)}/action`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
+  // Live Config / Profiles / Routing Rules / Indexers
+  getConfig: () => req<BitConfig>('/api/v1/config'),
+  upsertProfile: (name: string, profile: ProfileConfig) =>
+    req<{ ok: boolean }>('/api/v1/profiles', { method: 'POST', body: JSON.stringify({ name, ...profile }) }),
+  deleteProfile: (name: string) =>
+    req<{ ok: boolean }>(`/api/v1/profiles/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  setDefaultProfile: (name: string) =>
+    req<{ ok: boolean }>('/api/v1/profiles/default', { method: 'POST', body: JSON.stringify({ name }) }),
+  upsertRoutingRule: (rule: RoutingRule) =>
+    req<{ ok: boolean }>('/api/v1/routing-rules', { method: 'POST', body: JSON.stringify(rule) }),
+  deleteRoutingRule: (name: string) =>
+    req<{ ok: boolean }>(`/api/v1/routing-rules/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  upsertIndexer: (indexer: IndexerConfig) =>
+    req<{ ok: boolean }>('/api/v1/indexers', { method: 'POST', body: JSON.stringify(indexer) }),
+  deleteIndexer: (name: string) =>
+    req<{ ok: boolean }>(`/api/v1/indexers/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+
+  // PT / BD Meta & Cross-Seed
+  metaInspect: (payload: { target?: string; torrent_base64?: string }) =>
+    req<TorrentMeta>('/api/v1/meta/inspect', { method: 'POST', body: JSON.stringify(payload) }),
+  metaAudit: (target: string) =>
+    req<AuditReport>('/api/v1/meta/audit', { method: 'POST', body: JSON.stringify({ target }) }),
+  metaCreate: (payload: Record<string, unknown>) =>
+    req<{ output_path: string; meta: TorrentMeta }>('/api/v1/meta/create', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   crossSeedPlan: (profile = 'all') =>
     req<CrossSeedCandidate[]>(`/api/v1/cross-seed/plan?profile=${encodeURIComponent(profile)}`),
-
   whitelist: (query = '') =>
     req<WhitelistEntry[]>(`/api/v1/whitelist?q=${encodeURIComponent(query)}`),
 }

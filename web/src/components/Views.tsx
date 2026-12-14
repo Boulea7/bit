@@ -1,28 +1,33 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ChangeEvent } from 'react'
 import {
   CheckCircle2,
   Download,
   FileSearch,
   Hammer,
+  Info,
   Link2,
   Play,
+  Plus,
+  Plug,
   RefreshCw,
   Rss,
-  Save,
   Search,
   ShieldCheck,
-  ShieldX,
-  Terminal,
+  Trash2,
+  Upload,
 } from 'lucide-react'
 import { api } from '../api'
-import { formatBytes, formatTime } from '../format'
+import { formatBytes } from '../format'
+import { fileToBase64 } from './Modals'
 import type {
   AuditReport,
   CrossSeedCandidate,
-  LogEntry,
-  PeerLogEntry,
   ProfileHealth,
+  RssFeed,
+  RssRule,
+  SearchPlugin,
   SearchResult,
+  TorrentMeta,
   WhitelistEntry,
 } from '../types'
 
@@ -30,10 +35,20 @@ interface ToastFn {
   (msg: string, isErr?: boolean): void
 }
 
-export function SearchView({ onToast, onEnqueued }: { onToast: ToastFn; onEnqueued: () => void }) {
+export function SearchView({
+  profiles,
+  onToast,
+  onEnqueued,
+}: {
+  profiles: ProfileHealth[]
+  onToast: ToastFn
+  onEnqueued: () => void
+}) {
   const [query, setQuery] = useState('')
+  const [category, setCategory] = useState('')
   const [preferRes, setPreferRes] = useState('')
   const [preferSource, setPreferSource] = useState('')
+  const [preferCodec, setPreferCodec] = useState('')
   const [freeOnly, setFreeOnly] = useState(false)
   const [includeQb, setIncludeQb] = useState(false)
   const [minSeeders, setMinSeeders] = useState('1')
@@ -41,18 +56,44 @@ export function SearchView({ onToast, onEnqueued }: { onToast: ToastFn; onEnqueu
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [loading, setLoading] = useState(false)
 
+  // qBittorrent Search Plugins manager
+  const qbProfiles = profiles.filter((p) => p.capabilities?.search_plugins)
+  const [showPlugins, setShowPlugins] = useState(false)
+  const [pluginProfile, setPluginProfile] = useState(qbProfiles[0]?.name || '')
+  const [plugins, setPlugins] = useState<SearchPlugin[]>([])
+  const [pluginUrl, setPluginUrl] = useState('')
+
+  useEffect(() => {
+    if (!pluginProfile && qbProfiles[0]) setPluginProfile(qbProfiles[0].name)
+  }, [qbProfiles, pluginProfile])
+
+  const loadPlugins = async (prof = pluginProfile) => {
+    if (!prof) return
+    try {
+      setPlugins(await api.listSearchPlugins(prof))
+    } catch (e) {
+      onToast((e as Error).message, true)
+    }
+  }
+
+  useEffect(() => {
+    if (showPlugins && pluginProfile) loadPlugins(pluginProfile)
+  }, [showPlugins, pluginProfile])
+
   const runSearch = async () => {
     if (!query.trim()) return
     setLoading(true)
     try {
       const resp = await api.search({
         query: query.trim(),
+        category: category || undefined,
         prefer_resolution: preferRes || undefined,
         prefer_source: preferSource || undefined,
+        prefer_codec: preferCodec || undefined,
         freeleech_only: freeOnly,
         min_seeders: Number(minSeeders) || 0,
         include_qb_search: includeQb,
-        limit: 40,
+        limit: 50,
       })
       setResults(resp.results)
       setErrors(resp.errors || {})
@@ -76,6 +117,17 @@ export function SearchView({ onToast, onEnqueued }: { onToast: ToastFn; onEnqueu
     }
   }
 
+  const pluginOp = async (payload: Record<string, unknown>, msg: string) => {
+    if (!pluginProfile) return
+    try {
+      await api.searchPluginAction(pluginProfile, payload)
+      onToast(msg)
+      loadPlugins(pluginProfile)
+    } catch (e) {
+      onToast((e as Error).message, true)
+    }
+  }
+
   return (
     <div className="p-5 space-y-4 overflow-auto flex-1">
       <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-3">
@@ -84,7 +136,7 @@ export function SearchView({ onToast, onEnqueued }: { onToast: ToastFn; onEnqueu
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && runSearch()}
-            placeholder="Search across Prowlarr, Torznab/Jackett, TorrentCSV, Nyaa, and qB plugins..."
+            placeholder="Search across Prowlarr, Torznab/Jackett, TorrentCSV, Bitmagnet, Nyaa, and qB plugins..."
             className="flex-1 min-w-64 bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-emerald-500"
           />
           <button
@@ -94,29 +146,45 @@ export function SearchView({ onToast, onEnqueued }: { onToast: ToastFn; onEnqueu
           >
             <Search className="w-4 h-4" /> {loading ? 'Searching...' : 'Search'}
           </button>
+          <button
+            onClick={() => setShowPlugins((v) => !v)}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs ${
+              showPlugins
+                ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                : 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:bg-zinc-800'
+            }`}
+          >
+            <Plug className="w-3.5 h-3.5" /> qB Search Plugins
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-300">
-          <select
-            value={preferRes}
-            onChange={(e) => setPreferRes(e.target.value)}
-            className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1"
-          >
+          <select value={category} onChange={(e) => setCategory(e.target.value)} className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1">
+            <option value="">All Categories</option>
+            <option value="movies">Movies</option>
+            <option value="tv">TV Shows</option>
+            <option value="anime">Anime</option>
+            <option value="music">Music</option>
+            <option value="software">Software</option>
+          </select>
+          <select value={preferRes} onChange={(e) => setPreferRes(e.target.value)} className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1">
             <option value="">Any Resolution</option>
             <option value="2160p">Prefer 2160p / 4K</option>
             <option value="1080p">Prefer 1080p</option>
             <option value="720p">Prefer 720p</option>
           </select>
-          <select
-            value={preferSource}
-            onChange={(e) => setPreferSource(e.target.value)}
-            className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1"
-          >
+          <select value={preferSource} onChange={(e) => setPreferSource(e.target.value)} className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1">
             <option value="">Any Source</option>
             <option value="BDMV">Prefer BDMV Full Disc</option>
             <option value="REMUX">Prefer REMUX</option>
             <option value="BluRay">Prefer BluRay Encode</option>
             <option value="WEB-DL">Prefer WEB-DL</option>
+          </select>
+          <select value={preferCodec} onChange={(e) => setPreferCodec(e.target.value)} className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1">
+            <option value="">Any Codec</option>
+            <option value="HEVC">HEVC / x265</option>
+            <option value="AV1">AV1</option>
+            <option value="AVC">AVC / x264</option>
           </select>
           <label className="flex items-center gap-1.5">
             Min Seeders:
@@ -132,15 +200,107 @@ export function SearchView({ onToast, onEnqueued }: { onToast: ToastFn; onEnqueu
           </label>
           <label className="flex items-center gap-1.5 cursor-pointer">
             <input type="checkbox" checked={includeQb} onChange={(e) => setIncludeQb(e.target.checked)} className="accent-emerald-500" />
-            Include qBittorrent Plugins
+            Include qB Plugins
           </label>
         </div>
+
         {Object.keys(errors).length > 0 && (
           <div className="text-xs text-amber-300">
             Indexer warnings: {Object.entries(errors).map(([k, v]) => `${k}: ${v}`).join(' | ')}
           </div>
         )}
       </div>
+
+      {showPlugins && (
+        <div className="bg-zinc-900 border border-sky-500/30 rounded-xl p-4 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold text-zinc-100 flex items-center gap-2">
+              <Plug className="w-4 h-4 text-sky-400" /> qBittorrent Python Search Plugins (1:1)
+            </div>
+            {qbProfiles.length > 0 ? (
+              <div className="flex items-center gap-2">
+                <select
+                  value={pluginProfile}
+                  onChange={(e) => setPluginProfile(e.target.value)}
+                  className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1"
+                >
+                  {qbProfiles.map((p) => (
+                    <option key={p.name} value={p.name}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  onClick={() => pluginOp({ op: 'update' }, 'Updated all search plugins')}
+                  className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+                >
+                  Update All
+                </button>
+              </div>
+            ) : (
+              <span className="text-zinc-500">Add a qBittorrent profile under Profiles to manage remote search plugins.</span>
+            )}
+          </div>
+          {qbProfiles.length > 0 && (
+            <>
+              <div className="flex gap-2">
+                <input
+                  value={pluginUrl}
+                  onChange={(e) => setPluginUrl(e.target.value)}
+                  placeholder="https://raw.githubusercontent.com/.../plugin.py"
+                  className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 font-mono"
+                />
+                <button
+                  onClick={() => {
+                    if (!pluginUrl.trim()) return
+                    pluginOp({ op: 'install', sources: [pluginUrl.trim()] }, 'Plugin installed')
+                    setPluginUrl('')
+                  }}
+                  className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white"
+                >
+                  Install Plugin
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                {plugins.map((pl) => (
+                  <div key={pl.name} className="p-2.5 rounded bg-zinc-950 border border-zinc-800 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-medium text-zinc-200 truncate">
+                        {pl.full_name || pl.name} <span className="text-zinc-500 font-mono">v{pl.version}</span>
+                      </div>
+                      <div className="text-[11px] text-zinc-500 truncate">{pl.url}</div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        onClick={() =>
+                          pluginOp(
+                            { op: pl.enabled ? 'disable' : 'enable', names: [pl.name] },
+                            `${pl.enabled ? 'Disabled' : 'Enabled'} ${pl.name}`,
+                          )
+                        }
+                        className={`px-2 py-0.5 rounded border text-[10px] ${
+                          pl.enabled
+                            ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                            : 'bg-zinc-800 border-zinc-700 text-zinc-400'
+                        }`}
+                      >
+                        {pl.enabled ? 'ON' : 'OFF'}
+                      </button>
+                      <button
+                        onClick={() => pluginOp({ op: 'uninstall', names: [pl.name] }, `Uninstalled ${pl.name}`)}
+                        className="p-1 text-zinc-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {plugins.length === 0 && <div className="text-zinc-500">No search plugins loaded on {pluginProfile}.</div>}
+              </div>
+            </>
+          )}
+        </div>
+      )}
 
       <div className="bg-zinc-900 border border-zinc-800 rounded-xl overflow-hidden">
         <table className="w-full text-left text-xs border-collapse">
@@ -199,21 +359,60 @@ export function SearchView({ onToast, onEnqueued }: { onToast: ToastFn; onEnqueu
   )
 }
 
-export function RssView({ onToast }: { onToast: ToastFn }) {
-  const [data, setData] = useState<{ feeds: Array<Record<string, unknown>>; rules: Array<Record<string, unknown>> }>({
-    feeds: [],
-    rules: [],
-  })
+export function RssView({ profiles, onToast }: { profiles: ProfileHealth[]; onToast: ToastFn }) {
+  const [mode, setMode] = useState<'local' | 'remote'>('local')
+  const [feeds, setFeeds] = useState<RssFeed[]>([])
+  const [rules, setRules] = useState<RssRule[]>([])
   const [matches, setMatches] = useState<Array<Record<string, unknown>>>([])
   const [busy, setBusy] = useState(false)
 
-  const load = () => {
+  // Add Feed form
+  const [feedName, setFeedName] = useState('')
+  const [feedUrl, setFeedUrl] = useState('')
+  // Add Rule form
+  const [ruleName, setRuleName] = useState('')
+  const [mustContain, setMustContain] = useState('')
+  const [mustNotContain, setMustNotContain] = useState('')
+  const [epFilter, setEpFilter] = useState('')
+  const [ruleFeeds, setRuleFeeds] = useState('')
+  const [ruleProfile, setRuleProfile] = useState('')
+  const [ruleCat, setRuleCat] = useState('')
+  const [ruleTags, setRuleTags] = useState('')
+  const [useRegex, setUseRegex] = useState(false)
+  const [freeOnly, setFreeOnly] = useState(false)
+  const [addPaused, setAddPaused] = useState(false)
+
+  // Remote qB RSS state
+  const qbProfiles = profiles.filter((p) => p.capabilities?.rss && p.kind === 'qbittorrent')
+  const [remoteProf, setRemoteProf] = useState(qbProfiles[0]?.name || '')
+  const [remoteData, setRemoteData] = useState<{ feeds: RssFeed[]; rules: RssRule[] }>({ feeds: [], rules: [] })
+  const [remFeedUrl, setRemFeedUrl] = useState('')
+  const [remFeedPath, setRemFeedPath] = useState('')
+
+  const loadLocal = () => {
     api
       .listRss()
-      .then(setData)
+      .then((d) => {
+        setFeeds(d.feeds || [])
+        setRules(d.rules || [])
+      })
       .catch((e) => onToast((e as Error).message, true))
   }
-  useEffect(load, [])
+  const loadRemote = (p = remoteProf) => {
+    if (!p) return
+    api
+      .listRemoteRss(p)
+      .then(setRemoteData)
+      .catch((e) => onToast((e as Error).message, true))
+  }
+
+  useEffect(loadLocal, [])
+  useEffect(() => {
+    if (!remoteProf && qbProfiles[0]) setRemoteProf(qbProfiles[0].name)
+  }, [qbProfiles, remoteProf])
+  useEffect(() => {
+    if (mode === 'remote' && remoteProf) loadRemote(remoteProf)
+  }, [mode, remoteProf])
 
   const run = async (dry: boolean) => {
     setBusy(true)
@@ -228,74 +427,292 @@ export function RssView({ onToast }: { onToast: ToastFn }) {
     }
   }
 
+  const addFeed = async () => {
+    if (!feedName.trim() || !feedUrl.trim()) return
+    try {
+      await api.upsertRssFeed({ name: feedName.trim(), url: feedUrl.trim(), enabled: true })
+      onToast(`Saved feed "${feedName.trim()}"`)
+      setFeedName('')
+      setFeedUrl('')
+      loadLocal()
+    } catch (e) {
+      onToast((e as Error).message, true)
+    }
+  }
+
+  const addRule = async () => {
+    if (!ruleName.trim()) return
+    try {
+      await api.upsertRssRule({
+        name: ruleName.trim(),
+        enabled: true,
+        feeds: ruleFeeds.split(',').map((s) => s.trim()).filter(Boolean),
+        must_contain: mustContain.trim(),
+        must_not_contain: mustNotContain.trim(),
+        use_regex: useRegex,
+        episode_filter: epFilter.trim(),
+        smart_filter: false,
+        min_size_bytes: 0,
+        max_size_bytes: 0,
+        freeleech_only: freeOnly,
+        assigned_category: ruleCat.trim(),
+        tags: ruleTags.split(',').map((s) => s.trim()).filter(Boolean),
+        save_path: '',
+        target_profile: ruleProfile,
+        add_paused: addPaused,
+        ignore_days: 0,
+      })
+      onToast(`Saved auto-download rule "${ruleName.trim()}"`)
+      setRuleName('')
+      setMustContain('')
+      setMustNotContain('')
+      setEpFilter('')
+      loadLocal()
+    } catch (e) {
+      onToast((e as Error).message, true)
+    }
+  }
+
   return (
     <div className="p-5 space-y-4 overflow-auto flex-1 text-xs">
-      <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold flex items-center gap-2">
-          <Rss className="w-4 h-4 text-emerald-400" /> RSS Feeds &amp; qBittorrent-Compatible Auto-Download Rules
-        </h2>
-        <div className="flex gap-2">
-          <button
-            disabled={busy}
-            onClick={() => run(true)}
-            className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100"
-          >
-            Dry-Run Preview
-          </button>
-          <button
-            disabled={busy}
-            onClick={() => run(false)}
-            className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white"
-          >
-            <Play className="w-3.5 h-3.5" /> Execute Rules
-          </button>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-3">
+          <h2 className="text-sm font-semibold flex items-center gap-2">
+            <Rss className="w-4 h-4 text-emerald-400" /> RSS Feeds &amp; Auto-Download Rules
+          </h2>
+          <div className="flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5">
+            <button
+              onClick={() => setMode('local')}
+              className={`px-2.5 py-1 rounded-md ${mode === 'local' ? 'bg-emerald-500/20 text-emerald-300' : 'text-zinc-400'}`}
+            >
+              Local bit RSS
+            </button>
+            <button
+              onClick={() => setMode('remote')}
+              className={`px-2.5 py-1 rounded-md ${mode === 'remote' ? 'bg-emerald-500/20 text-emerald-300' : 'text-zinc-400'}`}
+            >
+              Remote qBittorrent RSS ({qbProfiles.length})
+            </button>
+          </div>
         </div>
+        {mode === 'local' && (
+          <div className="flex gap-2">
+            <button disabled={busy} onClick={() => run(true)} className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100">
+              Dry-Run Preview
+            </button>
+            <button
+              disabled={busy}
+              onClick={() => run(false)}
+              className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white"
+            >
+              <Play className="w-3.5 h-3.5" /> Execute Rules
+            </button>
+          </div>
+        )}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-2">
-          <div className="font-semibold text-zinc-200">Configured Feeds ({data.feeds.length})</div>
-          {data.feeds.length === 0 ? (
-            <div className="text-zinc-500">No RSS feeds configured in config.yaml yet.</div>
-          ) : (
-            data.feeds.map((f, i) => (
-              <div key={i} className="p-2.5 rounded bg-zinc-950 border border-zinc-800 flex justify-between">
-                <div>
-                  <div className="font-medium text-zinc-200">{String(f.name)}</div>
-                  <div className="font-mono text-[11px] text-zinc-500">{String(f.url)}</div>
-                </div>
-                <Badge text={f.enabled ? 'ENABLED' : 'DISABLED'} tone={f.enabled ? 'emerald' : 'zinc'} />
+      {mode === 'local' ? (
+        <>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Local Feeds CRUD */}
+            <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-3">
+              <div className="font-semibold text-zinc-200">Local Feeds ({feeds.length})</div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  value={feedName}
+                  onChange={(e) => setFeedName(e.target.value)}
+                  placeholder="Feed name (e.g. pt-4k)"
+                  className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5"
+                />
+                <input
+                  value={feedUrl}
+                  onChange={(e) => setFeedUrl(e.target.value)}
+                  placeholder="https://tracker.org/rss?passkey=..."
+                  className="sm:col-span-2 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 font-mono"
+                />
               </div>
-            ))
-          )}
-        </div>
+              <button onClick={addFeed} className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white">
+                <Plus className="w-3.5 h-3.5" /> Add / Update Feed
+              </button>
+              <div className="space-y-1.5 pt-1">
+                {feeds.map((f) => (
+                  <div key={f.name} className="p-2.5 rounded bg-zinc-950 border border-zinc-800 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-medium text-zinc-200">{f.name}</div>
+                      <div className="font-mono text-[11px] text-zinc-500 truncate">{f.url}</div>
+                    </div>
+                    <button
+                      onClick={async () => {
+                        await api.deleteRssFeed(f.name)
+                        onToast(`Deleted feed ${f.name}`)
+                        loadLocal()
+                      }}
+                      className="p-1 text-zinc-500 hover:text-rose-400 shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+                {feeds.length === 0 && <div className="text-zinc-500">No local RSS feeds configured yet.</div>}
+              </div>
+            </div>
 
-        <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-2">
-          <div className="font-semibold text-zinc-200">Auto-Download Rules ({data.rules.length})</div>
-          {data.rules.length === 0 ? (
-            <div className="text-zinc-500">No RSS rules configured in config.yaml yet.</div>
+            {/* Local Rules CRUD */}
+            <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-3">
+              <div className="font-semibold text-zinc-200">Auto-Download Rules ({rules.length})</div>
+              <div className="grid grid-cols-2 gap-2">
+                <input value={ruleName} onChange={(e) => setRuleName(e.target.value)} placeholder="Rule name" className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5" />
+                <input value={ruleFeeds} onChange={(e) => setRuleFeeds(e.target.value)} placeholder="Feeds CSV (blank=all)" className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5" />
+                <input value={mustContain} onChange={(e) => setMustContain(e.target.value)} placeholder="Must contain (e.g. 2160p REMUX)" className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5 font-mono" />
+                <input value={mustNotContain} onChange={(e) => setMustNotContain(e.target.value)} placeholder="Must NOT contain (e.g. CAM TS)" className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5 font-mono" />
+                <input value={epFilter} onChange={(e) => setEpFilter(e.target.value)} placeholder="Episode filter (e.g. S02E01-12)" className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5 font-mono" />
+                <select value={ruleProfile} onChange={(e) => setRuleProfile(e.target.value)} className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5">
+                  <option value="">Auto Smart Route</option>
+                  {profiles.map((p) => (
+                    <option key={p.name} value={p.name}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                <input value={ruleCat} onChange={(e) => setRuleCat(e.target.value)} placeholder="Assign category" className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5" />
+                <input value={ruleTags} onChange={(e) => setRuleTags(e.target.value)} placeholder="Assign tags CSV" className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5" />
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input type="checkbox" checked={useRegex} onChange={(e) => setUseRegex(e.target.checked)} className="accent-emerald-500" /> Regex
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input type="checkbox" checked={freeOnly} onChange={(e) => setFreeOnly(e.target.checked)} className="accent-emerald-500" /> Freeleech Only
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input type="checkbox" checked={addPaused} onChange={(e) => setAddPaused(e.target.checked)} className="accent-emerald-500" /> Add Paused
+                </label>
+                <button onClick={addRule} className="ml-auto inline-flex items-center gap-1 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white">
+                  <Plus className="w-3.5 h-3.5" /> Save Rule
+                </button>
+              </div>
+              <div className="space-y-1.5 pt-1">
+                {rules.map((r) => (
+                  <div key={r.name} className="p-2.5 rounded bg-zinc-950 border border-zinc-800 flex items-start justify-between gap-2">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium text-zinc-200">{r.name}</span>
+                        {r.freeleech_only && <Badge text="FREE" tone="emerald" />}
+                        {r.target_profile && <Badge text={r.target_profile} tone="sky" />}
+                      </div>
+                      <div className="text-zinc-400 font-mono text-[11px] truncate">
+                        must: {r.must_contain || '*'} | not: {r.must_not_contain || '—'} | ep: {r.episode_filter || '—'}
+                      </div>
+                    </div>
+                    <button
+                      onClick={async () => {
+                        await api.deleteRssRule(r.name)
+                        onToast(`Deleted rule ${r.name}`)
+                        loadLocal()
+                      }}
+                      className="p-1 text-zinc-500 hover:text-rose-400 shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+                {rules.length === 0 && <div className="text-zinc-500">No auto-download rules configured yet.</div>}
+              </div>
+            </div>
+          </div>
+
+          {matches.length > 0 && (
+            <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-2">
+              <div className="font-semibold text-zinc-200">Matched Articles ({matches.length})</div>
+              <pre className="bg-zinc-950 p-3 rounded border border-zinc-800 overflow-auto max-h-64 font-mono text-[11px]">
+                {JSON.stringify(matches, null, 2)}
+              </pre>
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-4">
+          {qbProfiles.length === 0 ? (
+            <div className="text-zinc-500">No qBittorrent profiles configured. Add one in the Profiles tab to manage remote qB RSS.</div>
           ) : (
-            data.rules.map((r, i) => (
-              <div key={i} className="p-2.5 rounded bg-zinc-950 border border-zinc-800 space-y-1">
-                <div className="flex justify-between">
-                  <span className="font-medium text-zinc-200">{String(r.name)}</span>
-                  <Badge text={r.freeleech_only ? 'FREE ONLY' : 'ALL'} tone="emerald" />
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <select value={remoteProf} onChange={(e) => setRemoteProf(e.target.value)} className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5">
+                  {qbProfiles.map((p) => (
+                    <option key={p.name} value={p.name}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                <button onClick={() => loadRemote(remoteProf)} className="px-3 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700">
+                  Refresh Remote RSS
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <input value={remFeedPath} onChange={(e) => setRemFeedPath(e.target.value)} placeholder="Feed path / name" className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5" />
+                <input value={remFeedUrl} onChange={(e) => setRemFeedUrl(e.target.value)} placeholder="Remote RSS feed URL" className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 font-mono" />
+                <button
+                  onClick={async () => {
+                    if (!remFeedUrl.trim()) return
+                    try {
+                      await api.remoteRssAction(remoteProf, { op: 'add_feed', url: remFeedUrl.trim(), path: remFeedPath.trim() })
+                      onToast('Added remote qB RSS feed')
+                      setRemFeedUrl('')
+                      setRemFeedPath('')
+                      loadRemote(remoteProf)
+                    } catch (e) {
+                      onToast((e as Error).message, true)
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white"
+                >
+                  Add Remote Feed
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <div className="font-semibold text-zinc-200">Remote Feeds ({remoteData.feeds.length})</div>
+                  {remoteData.feeds.map((f) => (
+                    <div key={f.name} className="p-2 rounded bg-zinc-950 border border-zinc-800 flex justify-between items-center gap-2">
+                      <div className="min-w-0">
+                        <div className="text-zinc-200">{f.name}</div>
+                        <div className="text-[11px] font-mono text-zinc-500 truncate">{f.url}</div>
+                      </div>
+                      <button
+                        onClick={async () => {
+                          await api.remoteRssAction(remoteProf, { op: 'remove_item', path: f.name })
+                          loadRemote(remoteProf)
+                        }}
+                        className="p-1 text-zinc-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
                 </div>
-                <div className="text-zinc-400 font-mono text-[11px]">
-                  must: {String(r.must_contain || '*')} | not: {String(r.must_not_contain || '—')} | ep: {String(r.episode_filter || '—')}
+                <div className="space-y-1.5">
+                  <div className="font-semibold text-zinc-200">Remote Auto-DL Rules ({remoteData.rules.length})</div>
+                  {remoteData.rules.map((r) => (
+                    <div key={r.name} className="p-2 rounded bg-zinc-950 border border-zinc-800 flex justify-between items-center gap-2">
+                      <div className="min-w-0">
+                        <div className="text-zinc-200">{r.name}</div>
+                        <div className="text-[11px] font-mono text-zinc-500 truncate">must: {r.must_contain || '*'}</div>
+                      </div>
+                      <button
+                        onClick={async () => {
+                          await api.remoteRssAction(remoteProf, { op: 'remove_rule', name: r.name })
+                          loadRemote(remoteProf)
+                        }}
+                        className="p-1 text-zinc-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
                 </div>
               </div>
-            ))
+            </>
           )}
-        </div>
-      </div>
-
-      {matches.length > 0 && (
-        <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-2">
-          <div className="font-semibold text-zinc-200">Matched Articles ({matches.length})</div>
-          <pre className="bg-zinc-950 p-3 rounded border border-zinc-800 overflow-auto max-h-64 font-mono text-[11px]">
-            {JSON.stringify(matches, null, 2)}
-          </pre>
         </div>
       )}
     </div>
@@ -303,6 +720,8 @@ export function RssView({ onToast }: { onToast: ToastFn }) {
 }
 
 export function ToolsView({ onToast }: { onToast: ToastFn }) {
+  const [inspectTarget, setInspectTarget] = useState('')
+  const [inspectedMeta, setInspectedMeta] = useState<TorrentMeta | null>(null)
   const [auditTarget, setAuditTarget] = useState('')
   const [auditReport, setAuditReport] = useState<AuditReport | null>(null)
   const [createIn, setCreateIn] = useState('')
@@ -318,6 +737,26 @@ export function ToolsView({ onToast }: { onToast: ToastFn }) {
     api.whitelist('').then(setWhitelist).catch(() => {})
     api.crossSeedPlan('all').then(setCrossSeed).catch(() => {})
   }, [])
+
+  const runInspect = async () => {
+    if (!inspectTarget.trim()) return
+    try {
+      setInspectedMeta(await api.metaInspect({ target: inspectTarget.trim() }))
+    } catch (e) {
+      onToast((e as Error).message, true)
+    }
+  }
+
+  const onInspectFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    try {
+      const b64 = await fileToBase64(file)
+      setInspectedMeta(await api.metaInspect({ torrent_base64: b64 }))
+    } catch (err) {
+      onToast((err as Error).message, true)
+    }
+  }
 
   const runAudit = async () => {
     if (!auditTarget.trim()) return
@@ -346,6 +785,50 @@ export function ToolsView({ onToast }: { onToast: ToastFn }) {
 
   return (
     <div className="p-5 space-y-5 overflow-auto flex-1 text-xs">
+      {/* .torrent / Magnet Inspector */}
+      <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-3">
+        <div className="font-semibold text-sm flex items-center gap-2">
+          <Info className="w-4 h-4 text-sky-400" /> .torrent &amp; Magnet Metadata Inspector (Passkeys Auto-Redacted)
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <input
+            value={inspectTarget}
+            onChange={(e) => setInspectTarget(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && runInspect()}
+            placeholder="Paste magnet:?xt=urn:btih:... or /path/to/file.torrent"
+            className="flex-1 min-w-64 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 font-mono"
+          />
+          <button onClick={runInspect} className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white">
+            Inspect
+          </button>
+          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 cursor-pointer text-zinc-200">
+            <Upload className="w-3.5 h-3.5" /> Inspect Local .torrent
+            <input type="file" accept=".torrent" onChange={onInspectFile} className="hidden" />
+          </label>
+        </div>
+        {inspectedMeta && (
+          <div className="p-3 rounded bg-zinc-950 border border-zinc-800 space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-zinc-100">{inspectedMeta.name}</span>
+              <Badge text={inspectedMeta.format.toUpperCase()} tone="sky" />
+              <Badge text={inspectedMeta.private ? 'PRIVATE (BEP 27)' : 'PUBLIC'} tone={inspectedMeta.private ? 'rose' : 'emerald'} />
+              {inspectedMeta.is_bdmv && <Badge text="BDMV" tone="violet" />}
+              {inspectedMeta.is_bdiso && <Badge text="BD ISO" tone="violet" />}
+              {inspectedMeta.source && <Badge text={`SRC: ${inspectedMeta.source}`} tone="amber" />}
+            </div>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2 font-mono text-[11px] text-zinc-400">
+              <div>InfoHash v1: <span className="text-zinc-200">{inspectedMeta.info_hash_v1 || '—'}</span></div>
+              <div>Total Size: <span className="text-zinc-200">{formatBytes(inspectedMeta.total_size)}</span></div>
+              <div>Piece Size: <span className="text-zinc-200">{formatBytes(inspectedMeta.piece_length)} ({inspectedMeta.piece_count} pcs)</span></div>
+              <div>Files: <span className="text-zinc-200">{inspectedMeta.file_count}</span></div>
+            </div>
+            {inspectedMeta.announce && (
+              <div className="font-mono text-[11px] text-zinc-400 truncate">Announce: {inspectedMeta.announce}</div>
+            )}
+          </div>
+        )}
+      </div>
+
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* PT/BD Auditor */}
         <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-3">
@@ -389,30 +872,10 @@ export function ToolsView({ onToast }: { onToast: ToastFn }) {
             <Hammer className="w-4 h-4 text-sky-400" /> PT/BD Torrent Creator (Auto Piece Ladder + Junk Stripping)
           </div>
           <div className="grid grid-cols-2 gap-2">
-            <input
-              value={createIn}
-              onChange={(e) => setCreateIn(e.target.value)}
-              placeholder="Input file or BDMV folder"
-              className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 font-mono"
-            />
-            <input
-              value={createOut}
-              onChange={(e) => setCreateOut(e.target.value)}
-              placeholder="Output .torrent path"
-              className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 font-mono"
-            />
-            <input
-              value={createTracker}
-              onChange={(e) => setCreateTracker(e.target.value)}
-              placeholder="Tracker announce URL"
-              className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 font-mono"
-            />
-            <input
-              value={createSource}
-              onChange={(e) => setCreateSource(e.target.value)}
-              placeholder="Source tag (e.g. MTEAM)"
-              className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 font-mono"
-            />
+            <input value={createIn} onChange={(e) => setCreateIn(e.target.value)} placeholder="Input file or BDMV folder" className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 font-mono" />
+            <input value={createOut} onChange={(e) => setCreateOut(e.target.value)} placeholder="Output .torrent path" className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 font-mono" />
+            <input value={createTracker} onChange={(e) => setCreateTracker(e.target.value)} placeholder="Tracker announce URL" className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 font-mono" />
+            <input value={createSource} onChange={(e) => setCreateSource(e.target.value)} placeholder="Source tag (e.g. MTEAM)" className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 font-mono" />
           </div>
           <div className="flex items-center justify-between">
             <label className="flex items-center gap-2 text-zinc-300 cursor-pointer">
@@ -432,10 +895,7 @@ export function ToolsView({ onToast }: { onToast: ToastFn }) {
           <div className="font-semibold text-sm flex items-center gap-2">
             <Link2 className="w-4 h-4 text-violet-400" /> Safe Hardlink Cross-Seed Planner ({crossSeed.length})
           </div>
-          <button
-            onClick={() => api.crossSeedPlan('all').then(setCrossSeed)}
-            className="text-zinc-400 hover:text-zinc-100 flex items-center gap-1"
-          >
+          <button onClick={() => api.crossSeedPlan('all').then(setCrossSeed)} className="text-zinc-400 hover:text-zinc-100 flex items-center gap-1">
             <RefreshCw className="w-3.5 h-3.5" /> Refresh
           </button>
         </div>
@@ -520,267 +980,7 @@ export function ToolsView({ onToast }: { onToast: ToastFn }) {
   )
 }
 
-export function ProfilesView({
-  profiles,
-  routingRules,
-  onRefresh,
-}: {
-  profiles: ProfileHealth[]
-  routingRules: Array<Record<string, unknown>>
-  onRefresh: () => void
-}) {
-  return (
-    <div className="p-5 space-y-5 overflow-auto flex-1 text-xs">
-      <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold">Multi-Backend Profiles, Doctor &amp; 1:1 Capability Matrix</h2>
-        <button onClick={onRefresh} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700">
-          <RefreshCw className="w-3.5 h-3.5" /> Run Doctor
-        </button>
-      </div>
-
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {profiles.map((p) => (
-          <div key={p.name} className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                {p.reachable ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                ) : (
-                  <ShieldX className="w-4 h-4 text-rose-400" />
-                )}
-                <span className="text-sm font-semibold text-zinc-100">{p.name}</span>
-                <Badge text={p.kind} tone="zinc" />
-                {p.default && <Badge text="DEFAULT" tone="sky" />}
-              </div>
-              <Badge text={p.pt_whitelisted ? 'PT WHITELISTED' : 'PUBLIC ONLY'} tone={p.pt_whitelisted ? 'emerald' : 'amber'} />
-            </div>
-            <div className="text-zinc-400 font-mono text-[11px]">
-              {p.reachable ? p.version || 'Connected' : `Unreachable: ${p.error}`}
-            </div>
-            <div className="flex flex-wrap gap-1">
-              {Object.entries(p.capabilities || {})
-                .filter(([, v]) => v)
-                .map(([k]) => (
-                  <span key={k} className="px-1.5 py-0.5 rounded bg-zinc-950 border border-zinc-800 text-[10px] text-zinc-400 font-mono">
-                    {k}
-                  </span>
-                ))}
-            </div>
-          </div>
-        ))}
-      </div>
-
-      <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-2">
-        <div className="font-semibold text-zinc-200">Active Smart Routing Rules ({routingRules.length})</div>
-        {routingRules.length === 0 ? (
-          <div className="text-zinc-500">
-            Default automatic routing active: public torrents → default profile; private (BEP 27) torrents → first PT-whitelisted profile.
-          </div>
-        ) : (
-          <pre className="bg-zinc-950 p-3 rounded border border-zinc-800 font-mono text-[11px] overflow-auto">
-            {JSON.stringify(routingRules, null, 2)}
-          </pre>
-        )}
-      </div>
-    </div>
-  )
-}
-
-export function SettingsView({
-  profiles,
-  activeProfile,
-  onToast,
-}: {
-  profiles: ProfileHealth[]
-  activeProfile: string
-  onToast: ToastFn
-}) {
-  const [target, setTarget] = useState(activeProfile === 'all' ? profiles[0]?.name || 'native' : activeProfile)
-  const [rawJson, setRawJson] = useState('{}')
-  const [dlLim, setDlLim] = useState('')
-  const [upLim, setUpLim] = useState('')
-
-  const load = (p: string) => {
-    api
-      .getPreferences(p)
-      .then((prefs) => setRawJson(JSON.stringify(prefs, null, 2)))
-      .catch((e) => onToast((e as Error).message, true))
-  }
-
-  useEffect(() => {
-    if (target) load(target)
-  }, [target])
-
-  const savePrefs = async () => {
-    try {
-      const parsed = JSON.parse(rawJson)
-      await api.setPreferences(target, parsed)
-      onToast(`Saved preferences on ${target}`)
-    } catch (e) {
-      onToast((e as Error).message, true)
-    }
-  }
-
-  return (
-    <div className="p-5 space-y-4 overflow-auto flex-1 text-xs">
-      <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold">Preferences &amp; Global Speed Limits (1:1 Backend Settings)</h2>
-        <select
-          value={target}
-          onChange={(e) => setTarget(e.target.value)}
-          className="bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5"
-        >
-          {profiles.map((p) => (
-            <option key={p.name} value={p.name}>
-              {p.name} ({p.kind})
-            </option>
-          ))}
-        </select>
-      </div>
-
-      <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 flex flex-wrap items-end gap-3">
-        <div>
-          <label className="block text-zinc-400 mb-1">Global Download Limit (B/s, 0=unlimited)</label>
-          <input
-            value={dlLim}
-            onChange={(e) => setDlLim(e.target.value)}
-            placeholder="0"
-            className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 font-mono w-44"
-          />
-        </div>
-        <div>
-          <label className="block text-zinc-400 mb-1">Global Upload Limit (B/s, 0=unlimited)</label>
-          <input
-            value={upLim}
-            onChange={(e) => setUpLim(e.target.value)}
-            placeholder="0"
-            className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 font-mono w-44"
-          />
-        </div>
-        <button
-          onClick={async () => {
-            try {
-              await api.setGlobalLimits(
-                target,
-                dlLim !== '' ? Number(dlLim) : undefined,
-                upLim !== '' ? Number(upLim) : undefined,
-              )
-              onToast(`Updated global speed limits on ${target}`)
-            } catch (e) {
-              onToast((e as Error).message, true)
-            }
-          }}
-          className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white"
-        >
-          Apply Global Limits
-        </button>
-      </div>
-
-      <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-2">
-        <div className="flex items-center justify-between">
-          <span className="font-medium text-zinc-200">Raw Backend Preferences JSON ({target})</span>
-          <button
-            onClick={savePrefs}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white"
-          >
-            <Save className="w-3.5 h-3.5" /> Save Preferences
-          </button>
-        </div>
-        <textarea
-          rows={18}
-          value={rawJson}
-          onChange={(e) => setRawJson(e.target.value)}
-          className="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-3 font-mono text-[11px] focus:outline-none focus:border-emerald-500"
-        />
-      </div>
-    </div>
-  )
-}
-
-export function LogsView({
-  profiles,
-  activeProfile,
-  onToast,
-}: {
-  profiles: ProfileHealth[]
-  activeProfile: string
-  onToast: ToastFn
-}) {
-  const [target, setTarget] = useState(activeProfile === 'all' ? profiles[0]?.name || 'native' : activeProfile)
-  const [mainLogs, setMainLogs] = useState<LogEntry[]>([])
-  const [peerLogs, setPeerLogs] = useState<PeerLogEntry[]>([])
-
-  const load = (p: string) => {
-    api
-      .getLogs(p, 150)
-      .then((res) => {
-        setMainLogs(res.main || [])
-        setPeerLogs(res.peers || [])
-      })
-      .catch((e) => onToast((e as Error).message, true))
-  }
-  useEffect(() => {
-    if (target) load(target)
-  }, [target])
-
-  return (
-    <div className="p-5 space-y-4 overflow-auto flex-1 text-xs">
-      <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold flex items-center gap-2">
-          <Terminal className="w-4 h-4 text-emerald-400" /> Execution &amp; Peer Logs (Passkeys Redacted)
-        </h2>
-        <div className="flex gap-2">
-          <select
-            value={target}
-            onChange={(e) => setTarget(e.target.value)}
-            className="bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5"
-          >
-            {profiles.map((p) => (
-              <option key={p.name} value={p.name}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-          <button onClick={() => load(target)} className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700">
-            Refresh
-          </button>
-        </div>
-      </div>
-
-      <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-3 font-mono text-[11px] space-y-1 max-h-96 overflow-auto">
-        {mainLogs.map((l) => (
-          <div key={l.id} className="flex gap-2">
-            <span className="text-zinc-500 shrink-0">{formatTime(l.timestamp)}</span>
-            <span
-              className={`uppercase w-16 shrink-0 ${
-                l.level === 'critical' ? 'text-rose-400' : l.level === 'warning' ? 'text-amber-400' : 'text-emerald-400'
-              }`}
-            >
-              [{l.level}]
-            </span>
-            <span className="text-zinc-200">{l.message}</span>
-          </div>
-        ))}
-        {mainLogs.length === 0 && <div className="text-zinc-500">No log entries recorded yet.</div>}
-      </div>
-
-      {peerLogs.length > 0 && (
-        <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-3 font-mono text-[11px] space-y-1">
-          <div className="text-zinc-300 font-sans font-semibold mb-2">Peer Security Log</div>
-          {peerLogs.map((l) => (
-            <div key={l.id} className="flex gap-2">
-              <span className="text-zinc-500">{formatTime(l.timestamp)}</span>
-              <span className="text-rose-400">{l.ip}</span>
-              <span className="text-zinc-300">{l.reason}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function Badge({ text, tone }: { text: string; tone: 'emerald' | 'sky' | 'violet' | 'amber' | 'rose' | 'zinc' }) {
+export function Badge({ text, tone }: { text: string; tone: 'emerald' | 'sky' | 'violet' | 'amber' | 'rose' | 'zinc' }) {
   const styles: Record<string, string> = {
     emerald: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
     sky: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
@@ -791,3 +991,5 @@ function Badge({ text, tone }: { text: string; tone: 'emerald' | 'sky' | 'violet
   }
   return <span className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${styles[tone]}`}>{text}</span>
 }
+
+export { CheckCircle2 }

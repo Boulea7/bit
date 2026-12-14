@@ -6,8 +6,8 @@
 
 编译产出的单个 `bit` 二进制即可一站式提供：
 - **内置纯 Rust BitTorrent 引擎**（`librqbit 9.1.0`）：支持会话持久化、fastresume、动态限速、分片位图、Peer 统计，以及真实的 **HTTP 206 Partial Content** 边下边播流媒体能力。
-- **全栈内嵌 Web UI**（`bit serve` → `http://127.0.0.1:19090/`）：通过 `rust-embed` 直接编入 Rust 单二进制，1:1 对齐 qBittorrent 工作流（实时吞吐折线图、Alt-Speed 开关、PT Guard 徽标、6 标签检查抽屉含可视化分片地图/文件优先级/Tracker 增删改/Peer 添加与封禁/WebSeeds/限速与重命名、拖放添加弹窗、H&R 与受保护标签删除预览弹窗、聚合搜索中心、RSS 规则、PT/BD 制种与合规审计、跨站辅种计划、多后端健康与能力矩阵、偏好编辑与实时日志）。
-- **qBittorrent WebAPI v2 兼容层（`/api/v2/*`）**：可被 Sonarr、Radarr、Lidarr、Autobrr 等 *arr 生态直接当作 qBittorrent 接入。
+- **全栈内嵌 Web UI**（`bit serve` → `http://127.0.0.1:19090/`）：通过 `rust-embed` 直接编入 Rust 单二进制，1:1 对齐 qBittorrent / VueTorrent 体验（SSE 实时流、全局拖放 `.torrent`、任务右键菜单、快捷键、底部状态栏含真实磁盘剩余空间与 DHT 节点数、分类/标签完整增删改、6 标签检查抽屉含全比例分片地图/SHA-1 分片哈希/Tracker 增删改/Peer 添加封禁/文件批量选跳重命名与内置 HTML5 HTTP 206 流播放器/WebSeeds/限速路径重命名、聚合搜索+qB 搜索插件管理、本地与远端 qB RSS 可视化 CRUD、Profiles/Indexers/智能路由规则可视化管理、种子/磁力元信息解析+PT/BD 审计制种辅种、分标签偏好设置与分级实时日志）。
+- **qBittorrent WebAPI v2 全量兼容层（`/api/v2/*`，65+ 端点）**：完整覆盖 `/sync/maindata`、`/sync/torrentPeers`、`/app/*`、`/transfer/*`、`/torrents/*`（同时兼容 v4 与 v5）、`/log/*`、`/rss/*` 与 `/search/*`，可被 Sonarr、Radarr、Lidarr、Autobrr、VueTorrent 与 qbit_manage 直接接入。
 - **6 大主流外置客户端 1:1 适配器**：qBittorrent（自动兼容 v4 `pause/resume` 与 v5 `stop/start`）、Transmission（含 409 Session-ID 握手）、Deluge（Web JSON-RPC）、rTorrent（XML-RPC）、rqbit（REST）、aria2（JSON-RPC 2.0）。
 - **极简日常 CLI + 全量 1:1 进阶 CLI**：日常操作仅需两个词（`bit ls` / `add` / `get` / `rm` / `find` / `watch` / `serve` / `mcp`），同时覆盖所有细粒度控制，原生支持 `--json`、`--jsonl`、`--fields` 字段投影、`--compact` 上下文压缩与语义化退出码。
 - **标准 MCP Server**（支持 `2025-03-26` 与 `2024-11-05`）：同时提供 stdio 与 Streamable HTTP（`/mcp`），收敛为 **18 个核心工具**、**4 个只读资源**与 **4 个工作流 Prompt**。

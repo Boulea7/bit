@@ -1,22 +1,38 @@
-import { useState, type ChangeEvent } from 'react'
-import { AlertTriangle, ShieldAlert, Upload, X } from 'lucide-react'
-import { api } from '../api'
+import { useEffect, useState, type ChangeEvent } from 'react'
+import { AlertTriangle, Copy, ExternalLink, Film, KeyRound, ShieldAlert, Upload, X } from 'lucide-react'
+import { api, setAuthToken } from '../api'
 import { formatBytes } from '../format'
 import type { DeletePreview, ProfileHealth } from '../types'
 
+export function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const buf = new Uint8Array(reader.result as ArrayBuffer)
+      let bin = ''
+      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i])
+      resolve(btoa(bin))
+    }
+    reader.onerror = () => reject(reader.error)
+    reader.readAsArrayBuffer(file)
+  })
+}
+
 interface AddModalProps {
   profiles: ProfileHealth[]
+  initialFile?: { name: string; base64: string } | null
   onClose: () => void
   onAdded: () => void
   onToast: (msg: string, isErr?: boolean) => void
 }
 
-export function AddTorrentModal({ profiles, onClose, onAdded, onToast }: AddModalProps) {
+export function AddTorrentModal({ profiles, initialFile, onClose, onAdded, onToast }: AddModalProps) {
   const [source, setSource] = useState('')
-  const [torrentBase64, setTorrentBase64] = useState('')
-  const [filename, setFilename] = useState('')
+  const [torrentBase64, setTorrentBase64] = useState(initialFile?.base64 || '')
+  const [filename, setFilename] = useState(initialFile?.name || '')
   const [profile, setProfile] = useState('')
   const [savePath, setSavePath] = useState('')
+  const [downloadPath, setDownloadPath] = useState('')
   const [category, setCategory] = useState('')
   const [tags, setTags] = useState('')
   const [rename, setRename] = useState('')
@@ -30,20 +46,21 @@ export function AddTorrentModal({ profiles, onClose, onAdded, onToast }: AddModa
   const [dlLimit, setDlLimit] = useState('')
   const [upLimit, setUpLimit] = useState('')
   const [ratioLimit, setRatioLimit] = useState('')
+  const [seedingTimeLimit, setSeedingTimeLimit] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
-  const onFilePick = (e: ChangeEvent<HTMLInputElement>) => {
+  useEffect(() => {
+    if (initialFile) {
+      setFilename(initialFile.name)
+      setTorrentBase64(initialFile.base64)
+    }
+  }, [initialFile])
+
+  const onFilePick = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
     setFilename(file.name)
-    const reader = new FileReader()
-    reader.onload = () => {
-      const buf = new Uint8Array(reader.result as ArrayBuffer)
-      let bin = ''
-      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i])
-      setTorrentBase64(btoa(bin))
-    }
-    reader.readAsArrayBuffer(file)
+    setTorrentBase64(await fileToBase64(file))
   }
 
   const submit = async () => {
@@ -59,6 +76,7 @@ export function AddTorrentModal({ profiles, onClose, onAdded, onToast }: AddModa
         torrent_base64: torrentBase64 || undefined,
         filename: filename || undefined,
         save_path: savePath.trim() || undefined,
+        download_path: downloadPath.trim() || undefined,
         category: category.trim() || undefined,
         tags: tags
           .split(',')
@@ -74,6 +92,7 @@ export function AddTorrentModal({ profiles, onClose, onAdded, onToast }: AddModa
         download_limit: dlLimit ? Number(dlLimit) : undefined,
         upload_limit: upLimit ? Number(upLimit) : undefined,
         ratio_limit: ratioLimit ? Number(ratioLimit) : undefined,
+        seeding_time_limit: seedingTimeLimit ? Number(seedingTimeLimit) : undefined,
         allow_private_native: allowPrivateNative,
       })
       onToast(`Added to ${res.profile} (${res.routed_by}): ${res.name || res.hash.slice(0, 10)}`)
@@ -111,7 +130,7 @@ export function AddTorrentModal({ profiles, onClose, onAdded, onToast }: AddModa
           <div className="flex items-center gap-3">
             <label className="flex items-center gap-2 px-3 py-2 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 hover:border-emerald-500/60 cursor-pointer text-zinc-300">
               <Upload className="w-4 h-4 text-emerald-400" />
-              <span>{filename || 'Upload .torrent file'}</span>
+              <span>{filename || 'Upload or drop .torrent file'}</span>
               <input type="file" accept=".torrent" onChange={onFilePick} className="hidden" />
             </label>
             {filename && (
@@ -153,6 +172,15 @@ export function AddTorrentModal({ profiles, onClose, onAdded, onToast }: AddModa
               />
             </div>
             <div>
+              <label className="block text-zinc-400 mb-1">Incomplete Download Path</label>
+              <input
+                value={downloadPath}
+                onChange={(e) => setDownloadPath(e.target.value)}
+                placeholder="Optional temp dir"
+                className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-2 font-mono"
+              />
+            </div>
+            <div>
               <label className="block text-zinc-400 mb-1">Category</label>
               <input
                 value={category}
@@ -179,7 +207,7 @@ export function AddTorrentModal({ profiles, onClose, onAdded, onToast }: AddModa
                 className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-2"
               />
             </div>
-            <div>
+            <div className="col-span-2">
               <label className="block text-zinc-400 mb-1">Content Layout</label>
               <select
                 value={contentLayout}
@@ -193,13 +221,13 @@ export function AddTorrentModal({ profiles, onClose, onAdded, onToast }: AddModa
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div>
               <label className="block text-zinc-400 mb-1">DL Limit (B/s)</label>
               <input
                 value={dlLimit}
                 onChange={(e) => setDlLimit(e.target.value)}
-                placeholder="0 = unlimited"
+                placeholder="0 = unlim"
                 className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 font-mono"
               />
             </div>
@@ -208,7 +236,7 @@ export function AddTorrentModal({ profiles, onClose, onAdded, onToast }: AddModa
               <input
                 value={upLimit}
                 onChange={(e) => setUpLimit(e.target.value)}
-                placeholder="0 = unlimited"
+                placeholder="0 = unlim"
                 className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 font-mono"
               />
             </div>
@@ -218,6 +246,15 @@ export function AddTorrentModal({ profiles, onClose, onAdded, onToast }: AddModa
                 value={ratioLimit}
                 onChange={(e) => setRatioLimit(e.target.value)}
                 placeholder="e.g. 2.0"
+                className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-zinc-400 mb-1">Seed Time (min)</label>
+              <input
+                value={seedingTimeLimit}
+                onChange={(e) => setSeedingTimeLimit(e.target.value)}
+                placeholder="e.g. 4320"
                 className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 font-mono"
               />
             </div>
@@ -382,6 +419,182 @@ export function DeleteConfirmModal({ preview, onClose, onDeleted, onToast }: Del
             className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white font-medium"
           >
             {busy ? 'Removing...' : deleteFiles ? 'Delete With Files' : 'Remove Torrent(s)'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function StreamPlayerModal({
+  title,
+  url,
+  onClose,
+  onToast,
+}: {
+  title: string
+  url: string
+  onClose: () => void
+  onToast: (msg: string, isErr?: boolean) => void
+}) {
+  const fullUrl = url.startsWith('http') ? url : `${window.location.origin}${url}`
+  const isAudio = /\.(mp3|flac|aac|ogg|wav|m4a|opus)$/i.test(title)
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="bg-zinc-900 border border-zinc-800 rounded-xl w-full max-w-4xl shadow-2xl overflow-hidden text-xs">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
+          <div className="flex items-center gap-2 font-semibold text-zinc-100 truncate">
+            <Film className="w-4 h-4 text-sky-400 shrink-0" />
+            <span className="truncate">{title}</span>
+            <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 font-mono text-[10px]">
+              HTTP 206 Range
+            </span>
+          </div>
+          <button onClick={onClose} className="text-zinc-400 hover:text-zinc-100">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="bg-black p-4 flex items-center justify-center">
+          {isAudio ? (
+            <audio controls autoPlay src={url} className="w-full" />
+          ) : (
+            <video controls autoPlay src={url} className="w-full max-h-[65vh] rounded" />
+          )}
+        </div>
+        <div className="px-4 py-3 border-t border-zinc-800 bg-zinc-950/70 flex flex-wrap items-center justify-between gap-2">
+          <code className="text-[11px] text-zinc-400 truncate max-w-xl">{fullUrl}</code>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => {
+                navigator.clipboard?.writeText(fullUrl)
+                onToast('Copied stream URL (open in IINA / VLC / mpv)')
+              }}
+              className="flex items-center gap-1 px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+            >
+              <Copy className="w-3.5 h-3.5" /> Copy URL
+            </button>
+            <a
+              href={url}
+              target="_blank"
+              rel="noreferrer"
+              className="flex items-center gap-1 px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white"
+            >
+              <ExternalLink className="w-3.5 h-3.5" /> Open Direct
+            </a>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export interface QuickPromptConfig {
+  title: string
+  fields: Array<{ key: string; label: string; placeholder?: string; initial?: string }>
+  submitLabel?: string
+  onSubmit: (values: Record<string, string>) => Promise<void>
+}
+
+export function QuickInputModal({
+  config,
+  onClose,
+}: {
+  config: QuickPromptConfig
+  onClose: () => void
+}) {
+  const [vals, setVals] = useState<Record<string, string>>(() => {
+    const m: Record<string, string> = {}
+    config.fields.forEach((f) => (m[f.key] = f.initial ?? ''))
+    return m
+  })
+  const [busy, setBusy] = useState(false)
+
+  const submit = async () => {
+    setBusy(true)
+    try {
+      await config.onSubmit(vals)
+      onClose()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="bg-zinc-900 border border-zinc-800 rounded-xl w-full max-w-md shadow-2xl overflow-hidden text-xs">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
+          <span className="font-semibold text-zinc-100">{config.title}</span>
+          <button onClick={onClose} className="text-zinc-400 hover:text-zinc-100">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="p-4 space-y-3">
+          {config.fields.map((f) => (
+            <div key={f.key}>
+              <label className="block text-zinc-400 mb-1">{f.label}</label>
+              <input
+                autoFocus={config.fields[0]?.key === f.key}
+                value={vals[f.key] ?? ''}
+                onChange={(e) => setVals((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                onKeyDown={(e) => e.key === 'Enter' && submit()}
+                placeholder={f.placeholder}
+                className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 font-mono focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+          ))}
+        </div>
+        <div className="flex justify-end gap-2 px-4 py-3 border-t border-zinc-800 bg-zinc-950/60">
+          <button onClick={onClose} className="px-3 py-1.5 rounded text-zinc-400 hover:text-zinc-100">
+            Cancel
+          </button>
+          <button
+            disabled={busy}
+            onClick={submit}
+            className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
+          >
+            {busy ? 'Saving...' : config.submitLabel || 'Apply'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function AuthTokenModal({ onSaved }: { onSaved: () => void }) {
+  const [tok, setTok] = useState('')
+  return (
+    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="bg-zinc-900 border border-zinc-800 rounded-xl w-full max-w-md shadow-2xl overflow-hidden text-xs">
+        <div className="px-4 py-3 border-b border-zinc-800 flex items-center gap-2 font-semibold text-zinc-100">
+          <KeyRound className="w-4 h-4 text-emerald-400" /> Daemon Authentication Required
+        </div>
+        <div className="p-4 space-y-3">
+          <p className="text-zinc-400">
+            This <code className="text-zinc-200">bit serve</code> instance requires an auth token configured under{' '}
+            <code>daemon.auth_token</code>.
+          </p>
+          <input
+            type="password"
+            value={tok}
+            onChange={(e) => setTok(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && tok.trim()) {
+                setAuthToken(tok)
+                onSaved()
+              }
+            }}
+            placeholder="Paste daemon auth_token"
+            className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 font-mono focus:outline-none focus:border-emerald-500"
+          />
+          <button
+            onClick={() => {
+              setAuthToken(tok)
+              onSaved()
+            }}
+            className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
+          >
+            Authenticate
           </button>
         </div>
       </div>

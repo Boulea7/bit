@@ -3,8 +3,8 @@ use base64::Engine as _;
 use bit_core::redact::{redact_torrent, redact_url};
 use bit_core::{
     AddOptions, AddResult, Backend, BackendKind, BitError, Capabilities, Category, FilePriority,
-    GlobalLimitOptions, ListFilter, Result, Torrent, TorrentFile, TorrentState, Tracker,
-    TransferStats,
+    GlobalLimitOptions, ListFilter, Peer, PreferencesMap, Result, Torrent, TorrentFile,
+    TorrentState, Tracker, TransferStats,
 };
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -488,6 +488,64 @@ impl Backend for RtorrentClient {
                 })
             })
             .collect())
+    }
+
+    async fn get_peers(&self, hash: &str) -> Result<Vec<Peer>> {
+        let val = self
+            .call_xml(
+                "p.multicall",
+                &[
+                    XmlVal::Str(hash.to_ascii_uppercase()),
+                    XmlVal::Str(String::new()),
+                    XmlVal::Str("p.address=".into()),
+                    XmlVal::Str("p.port=".into()),
+                    XmlVal::Str("p.client_version=".into()),
+                    XmlVal::Str("p.completed_percent=".into()),
+                    XmlVal::Str("p.down_rate=".into()),
+                    XmlVal::Str("p.up_rate=".into()),
+                    XmlVal::Str("p.down_total=".into()),
+                    XmlVal::Str("p.up_total=".into()),
+                ],
+            )
+            .await?;
+        Ok(val
+            .as_array()
+            .iter()
+            .filter_map(|row| {
+                let c = row.as_array();
+                if c.len() < 8 {
+                    return None;
+                }
+                Some(Peer {
+                    address: c[0].as_str(),
+                    port: c[1].as_i64().max(0) as u16,
+                    client: c[2].as_str(),
+                    country: String::new(),
+                    progress: (c[3].as_i64() as f64 / 100.0).clamp(0.0, 1.0),
+                    download_speed: c[4].as_i64().max(0) as u64,
+                    upload_speed: c[5].as_i64().max(0) as u64,
+                    downloaded: c[6].as_i64().max(0) as u64,
+                    uploaded: c[7].as_i64().max(0) as u64,
+                    flags: String::new(),
+                    connection: "TCP".into(),
+                    relevance: 0.0,
+                })
+            })
+            .collect())
+    }
+
+    async fn get_preferences(&self) -> Result<PreferencesMap> {
+        let mut prefs = PreferencesMap::new();
+        if let Ok(dir) = self.call_xml("directory.default", &[]).await {
+            prefs.insert("save_path".into(), serde_json::json!(dir.as_str()));
+        }
+        if let Ok(dl) = self.call_xml("throttle.global_down.max_rate", &[]).await {
+            prefs.insert("dl_limit".into(), serde_json::json!(dl.as_i64()));
+        }
+        if let Ok(up) = self.call_xml("throttle.global_up.max_rate", &[]).await {
+            prefs.insert("up_limit".into(), serde_json::json!(up.as_i64()));
+        }
+        Ok(prefs)
     }
 
     async fn set_location(&self, hashes: &[String], location: &str) -> Result<()> {

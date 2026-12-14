@@ -122,6 +122,7 @@ impl Backend for BitRemoteClient {
             sequential: true,
             first_last_prio: true,
             force_start: true,
+            super_seeding: true,
             categories: true,
             tags: true,
             auto_tmm: true,
@@ -132,15 +133,20 @@ impl Backend for BitRemoteClient {
             alt_speed: true,
             tracker_management: true,
             peers_inspect: true,
+            add_peers: true,
             ban_peers: true,
             piece_states: true,
+            piece_hashes: true,
             webseeds: true,
             move_location: true,
             rename: true,
+            rename_file_folder: true,
             export_torrent: true,
             recheck: true,
+            reannounce: true,
             preferences: true,
             logs: true,
+            rss: true,
             ..Default::default()
         }
     }
@@ -228,12 +234,26 @@ impl Backend for BitRemoteClient {
         self.action(json!({ "op": "add_trackers", "hash": hash, "urls": urls }))
             .await
     }
+    async fn edit_tracker(&self, hash: &str, orig_url: &str, new_url: &str) -> Result<()> {
+        self.action(
+            json!({ "op": "edit_tracker", "hash": hash, "orig_url": orig_url, "new_url": new_url }),
+        )
+        .await
+    }
+    async fn remove_trackers(&self, hash: &str, urls: &[String]) -> Result<()> {
+        self.action(json!({ "op": "remove_trackers", "hash": hash, "urls": urls }))
+            .await
+    }
     async fn get_peers(&self, hash: &str) -> Result<Vec<Peer>> {
         self.get_json(&format!(
             "/api/v1/native/torrents/{}/peers",
             urlencoding::encode(hash)
         ))
         .await
+    }
+    async fn add_peers(&self, hashes: &[String], peers: &[String]) -> Result<()> {
+        self.action(json!({ "op": "add_peers", "hashes": hashes, "peers": peers }))
+            .await
     }
     async fn ban_peers(&self, peers: &[String]) -> Result<()> {
         self.action(json!({ "op": "ban_peers", "peers": peers }))
@@ -242,6 +262,13 @@ impl Backend for BitRemoteClient {
     async fn get_piece_states(&self, hash: &str) -> Result<Vec<u8>> {
         self.get_json(&format!(
             "/api/v1/native/torrents/{}/pieces",
+            urlencoding::encode(hash)
+        ))
+        .await
+    }
+    async fn get_piece_hashes(&self, hash: &str) -> Result<Vec<String>> {
+        self.get_json(&format!(
+            "/api/v1/native/torrents/{}/piece-hashes",
             urlencoding::encode(hash)
         ))
         .await
@@ -275,8 +302,20 @@ impl Backend for BitRemoteClient {
         self.action(json!({ "op": "location", "hashes": hashes, "location": location }))
             .await
     }
+    async fn set_download_path(&self, hashes: &[String], path: &str) -> Result<()> {
+        self.action(json!({ "op": "download_path", "hashes": hashes, "path": path }))
+            .await
+    }
     async fn rename_torrent(&self, hash: &str, name: &str) -> Result<()> {
         self.action(json!({ "op": "rename", "hash": hash, "name": name }))
+            .await
+    }
+    async fn rename_file(&self, hash: &str, old_path: &str, new_path: &str) -> Result<()> {
+        self.action(json!({ "op": "rename_file", "hash": hash, "old_path": old_path, "new_path": new_path }))
+            .await
+    }
+    async fn rename_folder(&self, hash: &str, old_path: &str, new_path: &str) -> Result<()> {
+        self.action(json!({ "op": "rename_folder", "hash": hash, "old_path": old_path, "new_path": new_path }))
             .await
     }
     async fn set_queue_priority(&self, hashes: &[String], action: QueueAction) -> Result<()> {

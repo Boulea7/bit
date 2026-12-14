@@ -53,6 +53,7 @@ pub struct DeletePreview {
 /// Multi-backend orchestrator coordinating profiles, smart PT/BD routing, guardrails, and search cache.
 pub struct RouterManager {
     cfg: RwLock<Config>,
+    config_path: RwLock<Option<std::path::PathBuf>>,
     backends: RwLock<HashMap<String, Arc<dyn Backend>>>,
     search_cache: SearchCache,
 }
@@ -61,9 +62,15 @@ impl RouterManager {
     pub fn new(cfg: Config) -> Self {
         Self {
             cfg: RwLock::new(cfg),
+            config_path: RwLock::new(None),
             backends: RwLock::new(HashMap::new()),
             search_cache: SearchCache::default(),
         }
+    }
+
+    pub fn with_config_path(self, path: Option<std::path::PathBuf>) -> Self {
+        *self.config_path.write().unwrap() = path;
+        self
     }
 
     pub fn config(&self) -> Config {
@@ -72,6 +79,31 @@ impl RouterManager {
 
     pub fn update_config(&self, cfg: Config) {
         *self.cfg.write().unwrap() = cfg;
+    }
+
+    /// Applies an in-place config mutation, drops stale external backend clients so new credentials/URLs take effect,
+    /// and persists the updated YAML configuration to disk.
+    pub fn mutate_and_save_config<F>(&self, mutate: F) -> Result<Config>
+    where
+        F: FnOnce(&mut Config) -> Result<()>,
+    {
+        let next = {
+            let mut guard = self.cfg.write().unwrap();
+            let mut copy = guard.clone();
+            mutate(&mut copy)?;
+            *guard = copy.clone();
+            copy
+        };
+        // Invalidate cached external adapters while keeping any directly registered in-process native engine.
+        {
+            let mut pool = self.backends.write().unwrap();
+            pool.retain(|name, b| {
+                next.profiles.contains_key(name) && b.kind() == BackendKind::Native
+            });
+        }
+        let path = self.config_path.read().unwrap().clone();
+        next.save(path.as_deref())?;
+        Ok(next)
     }
 
     pub fn search_cache(&self) -> &SearchCache {
@@ -240,6 +272,44 @@ impl RouterManager {
                 Err(e) => {
                     errs.insert(name, redact_string(&e.message));
                 }
+            }
+        }
+        if let Some(sort_key) = filter.sort.as_deref()
+            && !sort_key.is_empty()
+        {
+            merged.sort_by(|a, b| {
+                let ord = match sort_key.to_ascii_lowercase().as_str() {
+                    "size" => a.size.cmp(&b.size),
+                    "progress" => a
+                        .progress
+                        .partial_cmp(&b.progress)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    "dl_speed" | "dlspeed" | "download_speed" => {
+                        a.download_speed.cmp(&b.download_speed)
+                    }
+                    "up_speed" | "upspeed" | "upload_speed" => a.upload_speed.cmp(&b.upload_speed),
+                    "ratio" => a
+                        .ratio
+                        .partial_cmp(&b.ratio)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    "eta" => a.eta.cmp(&b.eta),
+                    "added_at" | "added_on" => a.added_at.cmp(&b.added_at),
+                    "priority" => a.priority.cmp(&b.priority),
+                    _ => a
+                        .name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase()),
+                };
+                if filter.reverse { ord.reverse() } else { ord }
+            });
+        }
+        if let Some(off) = filter.offset
+            && off > 0
+        {
+            if off >= merged.len() {
+                merged.clear();
+            } else {
+                merged = merged.split_off(off);
             }
         }
         if let Some(lim) = filter.limit

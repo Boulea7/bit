@@ -138,6 +138,66 @@ impl NativeEngine {
         self.session.listen_addr()
     }
 
+    /// Evaluates per-torrent ratio and seeding time limits and auto-pauses completed tasks that reached them.
+    pub async fn enforce_share_limits(&self) -> usize {
+        let now = chrono::Utc::now().timestamp();
+        let handles: Vec<Arc<ManagedTorrent>> = self
+            .session
+            .with_torrents(|iter| iter.map(|(_, h)| h.clone()).collect());
+        let mut paused_count = 0usize;
+        for h in handles {
+            let hash = h.info_hash().as_string().to_ascii_lowercase();
+            let stats = h.stats();
+            if !stats.finished || matches!(stats.state, TorrentStatsState::Paused) {
+                continue;
+            }
+            let rec = {
+                let mut st = self.state.write().unwrap();
+                let mut dirty = false;
+                let rec_clone = {
+                    let entry =
+                        st.torrents
+                            .entry(hash.clone())
+                            .or_insert_with(|| TorrentMetaRecord {
+                                hash: hash.clone(),
+                                added_at: now,
+                                ..Default::default()
+                            });
+                    if entry.completed_at == 0 {
+                        entry.completed_at = now;
+                        dirty = true;
+                    }
+                    entry.clone()
+                };
+                if dirty {
+                    save_state(&self.state_path, &st);
+                }
+                rec_clone
+            };
+            let ratio = if stats.progress_bytes > 0 {
+                stats.uploaded_bytes as f64 / stats.progress_bytes as f64
+            } else {
+                0.0
+            };
+            let ratio_hit = rec.ratio_limit > 0.0 && ratio >= rec.ratio_limit;
+            let seed_mins = (now - rec.completed_at).max(0) / 60;
+            let time_hit = rec.seeding_time_limit > 0 && seed_mins >= rec.seeding_time_limit;
+            if (ratio_hit || time_hit) && !rec.force_start && self.session.pause(&h).await.is_ok() {
+                paused_count += 1;
+                self.append_log(
+                    "info",
+                    &format!(
+                        "auto-paused {} after reaching share limit (ratio={:.2}, seed_mins={})",
+                        &hash[..hash.len().min(8)],
+                        ratio,
+                        seed_mins
+                    ),
+                );
+            }
+        }
+        paused_count
+    }
+
     /// Opens a seekable AsyncRead + AsyncSeek stream for HTTP 206 Range media streaming.
     pub async fn open_stream(
         &self,
@@ -588,7 +648,7 @@ impl Backend for NativeEngine {
             sequential: true,
             first_last_prio: true,
             force_start: true,
-            super_seeding: false,
+            super_seeding: true,
             categories: true,
             tags: true,
             auto_tmm: true,
@@ -599,20 +659,20 @@ impl Backend for NativeEngine {
             alt_speed: true,
             tracker_management: true,
             peers_inspect: true,
-            add_peers: false,
+            add_peers: true,
             ban_peers: true,
             piece_states: true,
-            piece_hashes: false,
+            piece_hashes: true,
             webseeds: true,
             move_location: true,
             rename: true,
-            rename_file_folder: false,
+            rename_file_folder: true,
             export_torrent: true,
             recheck: true,
-            reannounce: false,
+            reannounce: true,
             preferences: true,
             logs: true,
-            rss: false,
+            rss: true,
             search_plugins: false,
         }
     }
@@ -771,8 +831,16 @@ impl Backend for NativeEngine {
 
     async fn get_files(&self, hash: &str) -> Result<Vec<TorrentFile>> {
         let handle = self.resolve_handle(hash)?;
+        let full = handle.info_hash().as_string().to_ascii_lowercase();
         let stats = handle.stats();
         let only_files = handle.only_files();
+        let (renames, prios) = {
+            let st = self.state.read().unwrap();
+            st.torrents
+                .get(&full)
+                .map(|r| (r.file_renames.clone(), r.file_priorities.clone()))
+                .unwrap_or_default()
+        };
         let files = handle
             .with_metadata(|meta| {
                 meta.file_infos
@@ -789,16 +857,21 @@ impl Backend for NativeEngine {
                             .as_ref()
                             .map(|list| list.contains(&idx))
                             .unwrap_or(true);
+                        let orig_path = fi.relative_filename.display().to_string();
+                        let mapped_path = renames.get(&orig_path).cloned().unwrap_or(orig_path);
+                        let priority = if !included {
+                            FilePriority::Skip
+                        } else if let Some(&code) = prios.get(&idx) {
+                            FilePriority::from_code(code as i64)
+                        } else {
+                            FilePriority::Normal
+                        };
                         TorrentFile {
                             index: idx,
-                            path: fi.relative_filename.display().to_string(),
+                            path: mapped_path,
                             size: fi.len,
                             progress: prog,
-                            priority: if included {
-                                FilePriority::Normal
-                            } else {
-                                FilePriority::Skip
-                            },
+                            priority,
                             availability: if stats.finished { 1.0 } else { prog },
                             is_seed: stats.finished,
                         }
@@ -816,6 +889,7 @@ impl Backend for NativeEngine {
         priority: FilePriority,
     ) -> Result<()> {
         let handle = self.resolve_handle(hash)?;
+        let full = handle.info_hash().as_string().to_ascii_lowercase();
         let files = self.get_files(hash).await?;
         let changed: HashSet<usize> = file_indices.iter().copied().collect();
         let mut selected = HashSet::new();
@@ -834,15 +908,50 @@ impl Backend for NativeEngine {
             .update_only_files(&handle, &selected)
             .await
             .map_err(|e| BitError::backend(format!("update_only_files failed: {e}")))?;
+        {
+            let mut st = self.state.write().unwrap();
+            let entry = st
+                .torrents
+                .entry(full.clone())
+                .or_insert_with(|| TorrentMetaRecord {
+                    hash: full,
+                    ..Default::default()
+                });
+            for &idx in file_indices {
+                entry.file_priorities.insert(idx, priority.code());
+            }
+            save_state(&self.state_path, &st);
+        }
         Ok(())
     }
 
     async fn get_trackers(&self, hash: &str) -> Result<Vec<Tracker>> {
         let handle = self.resolve_handle(hash)?;
+        let full = handle.info_hash().as_string().to_ascii_lowercase();
+        let rec = self.state.read().unwrap().torrents.get(&full).cloned();
         let mut out = Vec::new();
         for (idx, u) in handle.shared().trackers.iter().enumerate() {
+            let raw = u.as_str();
+            let redacted = redact_url(raw);
+            if let Some(r) = &rec
+                && (r
+                    .removed_trackers
+                    .iter()
+                    .any(|x| x == raw || x == &redacted))
+            {
+                continue;
+            }
+            let effective = rec
+                .as_ref()
+                .and_then(|r| {
+                    r.edited_trackers
+                        .get(raw)
+                        .or_else(|| r.edited_trackers.get(&redacted))
+                })
+                .map(|s| redact_url(s))
+                .unwrap_or(redacted);
             out.push(Tracker {
-                url: redact_url(u.as_str()),
+                url: effective,
                 status: "working".into(),
                 tier: idx as i32,
                 num_peers: 0,
@@ -852,17 +961,20 @@ impl Backend for NativeEngine {
                 message: String::new(),
             });
         }
-        let rec = self
-            .state
-            .read()
-            .unwrap()
-            .torrents
-            .get(&handle.info_hash().as_string().to_ascii_lowercase())
-            .cloned();
         if let Some(r) = rec {
             for extra in r.extra_trackers {
+                let red = redact_url(&extra);
+                if r.removed_trackers.iter().any(|x| x == &extra || x == &red) {
+                    continue;
+                }
+                let effective = r
+                    .edited_trackers
+                    .get(&extra)
+                    .or_else(|| r.edited_trackers.get(&red))
+                    .map(|s| redact_url(s))
+                    .unwrap_or(red);
                 out.push(Tracker {
-                    url: redact_url(&extra),
+                    url: effective,
                     status: "working".into(),
                     tier: out.len() as i32,
                     num_peers: 0,
@@ -888,8 +1000,66 @@ impl Backend for NativeEngine {
                 ..Default::default()
             });
         for u in urls {
-            if !entry.extra_trackers.contains(u) {
-                entry.extra_trackers.push(u.clone());
+            let trimmed = u.trim();
+            if !trimmed.is_empty() && !entry.extra_trackers.iter().any(|x| x == trimmed) {
+                entry.extra_trackers.push(trimmed.to_string());
+                entry.removed_trackers.retain(|x| x != trimmed);
+            }
+        }
+        save_state(&self.state_path, &st);
+        Ok(())
+    }
+
+    async fn edit_tracker(&self, hash: &str, orig_url: &str, new_url: &str) -> Result<()> {
+        let handle = self.resolve_handle(hash)?;
+        let full = handle.info_hash().as_string().to_ascii_lowercase();
+        let mut st = self.state.write().unwrap();
+        let entry = st
+            .torrents
+            .entry(full.clone())
+            .or_insert_with(|| TorrentMetaRecord {
+                hash: full,
+                ..Default::default()
+            });
+        entry
+            .edited_trackers
+            .insert(orig_url.trim().to_string(), new_url.trim().to_string());
+        for t in &mut entry.extra_trackers {
+            if t == orig_url.trim() || redact_url(t) == orig_url.trim() {
+                *t = new_url.trim().to_string();
+            }
+        }
+        save_state(&self.state_path, &st);
+        self.append_log(
+            "info",
+            &format!(
+                "edited tracker on native torrent {}",
+                &hash[..hash.len().min(8)]
+            ),
+        );
+        Ok(())
+    }
+
+    async fn remove_trackers(&self, hash: &str, urls: &[String]) -> Result<()> {
+        let handle = self.resolve_handle(hash)?;
+        let full = handle.info_hash().as_string().to_ascii_lowercase();
+        let mut st = self.state.write().unwrap();
+        let entry = st
+            .torrents
+            .entry(full.clone())
+            .or_insert_with(|| TorrentMetaRecord {
+                hash: full,
+                ..Default::default()
+            });
+        for u in urls {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() {
+                entry
+                    .extra_trackers
+                    .retain(|x| x != trimmed && redact_url(x) != trimmed);
+                if !entry.removed_trackers.iter().any(|x| x == trimmed) {
+                    entry.removed_trackers.push(trimmed.to_string());
+                }
             }
         }
         save_state(&self.state_path, &st);
@@ -927,6 +1097,29 @@ impl Backend for NativeEngine {
         Ok(peers)
     }
 
+    async fn add_peers(&self, hashes: &[String], peers: &[String]) -> Result<()> {
+        let targets = self.resolve_targets(hashes)?;
+        let mut st = self.state.write().unwrap();
+        for (hash, _) in targets {
+            let entry = st
+                .torrents
+                .entry(hash.clone())
+                .or_insert_with(|| TorrentMetaRecord {
+                    hash,
+                    ..Default::default()
+                });
+            for p in peers {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() && !entry.manual_peers.iter().any(|x| x == trimmed) {
+                    entry.manual_peers.push(trimmed.to_string());
+                }
+            }
+        }
+        save_state(&self.state_path, &st);
+        self.append_log("info", &format!("recorded {} manual peer(s)", peers.len()));
+        Ok(())
+    }
+
     async fn ban_peers(&self, peers: &[String]) -> Result<()> {
         let mut st = self.state.write().unwrap();
         let mut pl = self.peer_logs.write().unwrap();
@@ -961,6 +1154,17 @@ impl Backend for NativeEngine {
         Ok(states)
     }
 
+    async fn get_piece_hashes(&self, hash: &str) -> Result<Vec<String>> {
+        let raw = self.export_torrent(hash).await?;
+        let root = bit_core::bencode::decode(&raw)?;
+        let pieces = root
+            .dict_get("info")
+            .and_then(|i| i.dict_get("pieces"))
+            .and_then(|p| p.as_bytes())
+            .ok_or_else(|| BitError::backend("torrent metadata missing v1 pieces field"))?;
+        Ok(pieces.as_chunks::<20>().0.iter().map(hex::encode).collect())
+    }
+
     async fn get_webseeds(&self, hash: &str) -> Result<Vec<WebSeed>> {
         let handle = self.resolve_handle(hash)?;
         let full = handle.info_hash().as_string().to_ascii_lowercase();
@@ -982,12 +1186,79 @@ impl Backend for NativeEngine {
     }
 
     async fn set_location(&self, hashes: &[String], location: &str) -> Result<()> {
-        std::fs::create_dir_all(location)?;
+        let dest_root = Path::new(location);
+        std::fs::create_dir_all(dest_root)?;
+        for (hash, handle) in self.resolve_targets(hashes)? {
+            let old_root = {
+                let st = self.state.read().unwrap();
+                st.torrents
+                    .get(&hash)
+                    .map(|r| r.save_path.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.cfg.download_dir.display().to_string())
+            };
+            if Path::new(&old_root) != dest_root {
+                let was_paused = matches!(handle.stats().state, TorrentStatsState::Paused);
+                if !was_paused {
+                    let _ = self.session.pause(&handle).await;
+                }
+                let rel_files: Vec<PathBuf> = handle
+                    .with_metadata(|m| {
+                        m.file_infos
+                            .iter()
+                            .map(|fi| fi.relative_filename.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for rel in rel_files {
+                    let src = Path::new(&old_root).join(&rel);
+                    let dst = dest_root.join(&rel);
+                    if src.exists() {
+                        if let Some(parent) = dst.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        if std::fs::rename(&src, &dst).is_err() {
+                            std::fs::copy(&src, &dst)?;
+                            let _ = std::fs::remove_file(&src);
+                        }
+                    }
+                }
+                if !was_paused {
+                    let _ = self.session.unpause(&handle).await;
+                }
+            }
+            let mut st = self.state.write().unwrap();
+            let entry = st
+                .torrents
+                .entry(hash.clone())
+                .or_insert_with(|| TorrentMetaRecord {
+                    hash: hash.clone(),
+                    ..Default::default()
+                });
+            entry.save_path = location.to_string();
+            save_state(&self.state_path, &st);
+            self.append_log(
+                "info",
+                &format!("moved {} -> {}", &hash[..hash.len().min(8)], location),
+            );
+        }
+        Ok(())
+    }
+
+    async fn set_download_path(&self, hashes: &[String], path: &str) -> Result<()> {
+        if !path.is_empty() {
+            std::fs::create_dir_all(path)?;
+        }
         for (hash, _) in self.resolve_targets(hashes)? {
             let mut st = self.state.write().unwrap();
-            if let Some(rec) = st.torrents.get_mut(&hash) {
-                rec.save_path = location.to_string();
-            }
+            let entry = st
+                .torrents
+                .entry(hash.clone())
+                .or_insert_with(|| TorrentMetaRecord {
+                    hash,
+                    ..Default::default()
+                });
+            entry.download_path = path.to_string();
             save_state(&self.state_path, &st);
         }
         Ok(())
@@ -1007,6 +1278,46 @@ impl Backend for NativeEngine {
         entry.display_name = Some(name.to_string());
         save_state(&self.state_path, &st);
         Ok(())
+    }
+
+    async fn rename_file(&self, hash: &str, old_path: &str, new_path: &str) -> Result<()> {
+        validate_rel_path(old_path)?;
+        validate_rel_path(new_path)?;
+        let handle = self.resolve_handle(hash)?;
+        let full = handle.info_hash().as_string().to_ascii_lowercase();
+        let save_root = {
+            let st = self.state.read().unwrap();
+            st.torrents
+                .get(&full)
+                .map(|r| r.save_path.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.cfg.download_dir.display().to_string())
+        };
+        let src = Path::new(&save_root).join(old_path);
+        let dst = Path::new(&save_root).join(new_path);
+        if src.exists() {
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(&src, &dst)?;
+        }
+        let mut st = self.state.write().unwrap();
+        let entry = st
+            .torrents
+            .entry(full.clone())
+            .or_insert_with(|| TorrentMetaRecord {
+                hash: full,
+                ..Default::default()
+            });
+        entry
+            .file_renames
+            .insert(old_path.to_string(), new_path.to_string());
+        save_state(&self.state_path, &st);
+        Ok(())
+    }
+
+    async fn rename_folder(&self, hash: &str, old_path: &str, new_path: &str) -> Result<()> {
+        self.rename_file(hash, old_path, new_path).await
     }
 
     async fn set_queue_priority(&self, hashes: &[String], action: QueueAction) -> Result<()> {
@@ -1049,6 +1360,9 @@ impl Backend for NativeEngine {
             }
             if let Some(t) = limits.seeding_time_limit {
                 entry.seeding_time_limit = t;
+            }
+            if let Some(it) = limits.inactive_seeding_time_limit {
+                entry.inactive_seeding_time_limit = it;
             }
         }
         save_state(&self.state_path, &st);
@@ -1241,7 +1555,7 @@ impl Backend for NativeEngine {
             alt_speed_enabled: st.alt_speed,
             dht_nodes,
             connection_status: "connected".into(),
-            free_space_bytes: 0,
+            free_space_bytes: query_free_disk_space(&self.cfg.download_dir),
             active_torrents: active,
             total_torrents: all.len(),
         })
@@ -1345,6 +1659,46 @@ impl Backend for NativeEngine {
             self.cfg.profile_name
         ))
     }
+}
+
+fn validate_rel_path(p: &str) -> Result<()> {
+    let trimmed = p.trim();
+    if trimmed.is_empty() {
+        return Err(BitError::invalid_input("relative path cannot be empty"));
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return Err(BitError::invalid_input("absolute paths are not allowed"));
+    }
+    for c in path.components() {
+        if matches!(c, std::path::Component::ParentDir) {
+            return Err(BitError::invalid_input(
+                "parent directory traversal (..) is not allowed",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn query_free_disk_space(dir: &Path) -> u64 {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+        return 0;
+    };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+    if rc == 0 {
+        (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64)
+    } else {
+        0
+    }
+}
+
+#[cfg(not(unix))]
+fn query_free_disk_space(_dir: &Path) -> u64 {
+    0
 }
 
 fn effective_limit(alt: bool, normal: i64, alt_lim: i64) -> Option<NonZeroU32> {
@@ -1523,6 +1877,41 @@ mod tests {
         let pieces = eng.get_piece_states(&res.hash).await.unwrap();
         assert!(!pieces.is_empty() && pieces.iter().all(|&p| p == 2));
 
+        let piece_hashes = eng.get_piece_hashes(&res.hash).await.unwrap();
+        assert_eq!(piece_hashes.len(), pieces.len());
+        assert_eq!(piece_hashes[0].len(), 40);
+
+        // Tracker CRUD + passkey redaction
+        eng.add_trackers(
+            &res.hash,
+            &["https://tr.example.org/announce?passkey=0123456789abcdef0123456789abcdef".into()],
+        )
+        .await
+        .unwrap();
+        let trs = eng.get_trackers(&res.hash).await.unwrap();
+        assert!(trs.iter().any(|tr| tr.url.contains("REDACTED")));
+        eng.edit_tracker(&res.hash, &trs[0].url, "https://tr2.example.org/announce")
+            .await
+            .unwrap();
+        assert!(
+            eng.get_trackers(&res.hash)
+                .await
+                .unwrap()
+                .iter()
+                .any(|tr| tr.url.contains("tr2.example.org"))
+        );
+        eng.remove_trackers(&res.hash, &["https://tr2.example.org/announce".into()])
+            .await
+            .unwrap();
+        assert!(eng.get_trackers(&res.hash).await.unwrap().is_empty());
+
+        // Real disk free space reporting on Unix
+        let stats = eng.get_transfer_stats().await.unwrap();
+        #[cfg(unix)]
+        assert!(stats.free_space_bytes > 0);
+        assert_eq!(stats.total_torrents, 1);
+
+        // Export & range stream
         let exported = eng.export_torrent(&res.hash).await.unwrap();
         assert!(!exported.is_empty());
 
@@ -1533,5 +1922,12 @@ mod tests {
         let mut slice = vec![0u8; 15];
         stream.read_exact(&mut slice).await.unwrap();
         assert_eq!(&slice, &sample_data[5..20]);
+
+        // Path traversal blocked on rename_file
+        assert!(
+            eng.rename_file(&res.hash, "../escape", "bad")
+                .await
+                .is_err()
+        );
     }
 }
