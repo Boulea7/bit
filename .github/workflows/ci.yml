@@ -6,20 +6,45 @@ on:
   pull_request:
     branches: [main]
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  test:
+  check-and-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+
+      - uses: pnpm/action-setup@v4
         with:
-          go-version-file: go.mod
-          cache: true
-      - name: Check formatting
-        run: test -z "$(gofmt -s -l .)"
-      - name: Vet
-        run: go vet ./...
-      - name: Test with race detector
-        run: go test -race -count=1 ./...
-      - name: Build binary
-        run: go build -o bin/bit ./cmd/bit
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build embedded Web UI (web/dist)
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build single binary with embedded Web UI
+        run: cargo build -p bit-cli

@@ -1,10 +1,10 @@
 # MCP Integration Guide
 
-`bit` ships a built-in Model Context Protocol (MCP) server (`bit mcp`) supporting both **stdio** and **Streamable HTTP** (`2025-03-26` / `2024-11-05`).
+`bit` ships a Rust, spec-compliant **Model Context Protocol** server supporting protocol versions `2025-03-26` and `2024-11-05` over both **stdio** and **Streamable HTTP** (`/mcp`).
 
-## 1. Stdio Mode (Claude Code, Codex, Cursor, Antigravity)
+## Transport Modes
 
-Add the following server block to your MCP client configuration:
+### 1. Local Stdio (Claude Desktop / Cursor / Codex / Antigravity)
 
 ```json
 {
@@ -13,50 +13,50 @@ Add the following server block to your MCP client configuration:
       "command": "bit",
       "args": ["mcp", "--transport", "stdio"],
       "env": {
-        "BIT_CONFIG": "/Users/yourname/.config/bit/config.yaml"
+        "BIT_CONFIG": "~/.config/bit/config.yaml"
       }
     }
   }
 }
 ```
 
-## 2. Streamable HTTP Mode (Remote / Containerized Agents)
+### 2. Streamable HTTP (Embedded in `bit serve` or Standalone)
 
-Start a standalone HTTP MCP server:
+- **All-in-one daemon**: `bit serve --listen 127.0.0.1:19090` exposes MCP directly at `http://127.0.0.1:19090/mcp` alongside the embedded Web UI, `/api/v1/*`, and `/api/v2/*`.
+- **Standalone MCP HTTP**: `bit mcp --transport http --listen 127.0.0.1:19091` exposes `http://127.0.0.1:19091/mcp`.
 
-```bash
-bit mcp --transport http --addr 127.0.0.1:19091
-```
+## Tool Catalog (18 Consolidated Tools)
 
-Or run the built-in native BitTorrent daemon and MCP HTTP endpoint together in one process:
+`bit` consolidates qBittorrent's 50+ REST endpoints and PT/BD workflows into **18 focused tools** to preserve LLM tool-selection accuracy and context budget:
 
-```bash
-bit daemon --with-mcp --mcp-addr 127.0.0.1:19091
-```
+| Tool | Purpose |
+|---|---|
+| `bit_status` | Global transfer speeds, active counts, and profile health |
+| `bit_profiles` | Configured backends, 1:1 capabilities, PT whitelist flags, routing rules |
+| `bit_list_torrents` | Multi-profile filtered/sorted/paginated listing (`compact=true` default) |
+| `bit_inspect_torrent` | Single torrent + selective `include`: `properties`, `files`, `trackers`, `peers`, `pieces`, `webseeds`, `stream_url` |
+| `bit_add_torrent` | Add via magnet, URL, local path, base64, or opaque `search_result_id` with smart PT/BD routing |
+| `bit_control_torrents` | Batch `start`, `stop`, `recheck`, `reannounce`, `queue_top/up/down/bottom`, `set_flags` |
+| `bit_remove_torrents` | Safe delete with `dry_run=true` H&R/protected-tag preview and `confirm=true` gate |
+| `bit_manage_files` | `set_file_priority`, `move`, `rename`, `rename_file`, `rename_folder`, `export`, `stream_url` |
+| `bit_manage_taxonomy` | Categories and tags CRUD & batch assignment |
+| `bit_manage_limits_and_prefs` | Per-torrent/global speed & ratio limits, alt-speed toggle, tracker CRUD, peer add/ban, preferences, logs |
+| `bit_search` | Parallel Prowlarr/Torznab/public/qB-plugin search with quality ranking and secret-isolated `search_result_id` |
+| `bit_manage_search_plugins` | qBittorrent Python search plugin list/install/uninstall/enable/disable/update |
+| `bit_manage_rss` | Local & remote qBittorrent RSS feeds and auto-download rules (`dry_run` supported) |
+| `bit_inspect_or_audit_meta` | Inspect `.torrent`/magnet or audit PT/BD compliance (piece ladder, BDMV/CERTIFICATE, junk files) |
+| `bit_create_torrent` | Create PT/BD-compliant `.torrent` with automatic piece-size ladder |
+| `bit_plan_cross_seed` | Safe hardlink cross-seeding plan (blocks incomplete tasks) |
+| `bit_pt_whitelist` | Query curated PT/BD client whitelist & compliance database |
+| `bit_wait_progress` | Bounded wait for completion progress (max 60s per call) |
 
-The endpoint listens on `POST http://127.0.0.1:19091/mcp` and issues `Mcp-Session-Id` headers on `initialize`.
+## Resources (4) & Prompts (4)
 
-## 3. Exposed MCP Capabilities
+- **Resources**: `torrent://status`, `torrent://profiles`, `torrent://torrents`, `torrent://whitelist`
+- **Prompts**: `find-and-download`, `audit-pt-release`, `triage-stalled-torrents`, `safe-ratio-cleanup`
 
-### Tools (17 consolidated tools)
-- **Observation**: `bit_status`, `bit_profiles`, `bit_list_torrents`, `bit_inspect_torrent`, `bit_wait_progress`
-- **Lifecycle & Files**: `bit_add_torrent`, `bit_control_torrents`, `bit_remove_torrents`, `bit_manage_files`
-- **Organization & Limits**: `bit_manage_taxonomy`, `bit_manage_limits_and_prefs`
-- **Discovery & Automation**: `bit_search`, `bit_manage_rss`
-- **PT/BD Compliance & Tooling**: `bit_inspect_or_audit_meta`, `bit_create_torrent`, `bit_plan_cross_seed`, `bit_pt_whitelist`
+## Built-in Security Isolation
 
-### Resources (4 URIs)
-- `torrent://status`
-- `torrent://profiles`
-- `torrent://torrents`
-- `torrent://whitelist`
-
-### Prompts (4 templates)
-- `find-and-download`
-- `audit-pt-release`
-- `triage-stalled-torrents`
-- `safe-ratio-cleanup`
-
-## 4. Secret Isolation for Private Indexers
-
-When an agent calls `bit_search`, `bit` redacts tracker passkeys and Prowlarr/Jackett API keys from every returned URL, and issues an opaque handle such as `"search_result_id": "sr_1"`. The agent passes `search_result_id` back to `bit_add_torrent`, which resolves the real download URL internally without ever exposing credentials to the LLM context.
+1. **Opaque Search Handles**: `bit_search` strips passkeys and API keys from every returned `download_url` and `magnet_uri`, returning an opaque `search_result_id` (`sr_1`, `sr_2`, ...) backed by an in-memory server cache. Agents pass `search_result_id` into `bit_add_torrent` without secrets ever entering the LLM transcript.
+2. **BEP 27 PT Guard**: Private torrents are automatically steered to configured PT-whitelisted backends or rejected with `PT_WHITELIST_BLOCKED`.
+3. **Destructive Confirmation Gate**: `bit_remove_torrents` rejects `delete_files=true` or protected-tag tasks (`hr`, `keep`, `pt-perm`) until `confirm=true` is explicitly provided after previewing.

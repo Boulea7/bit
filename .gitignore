@@ -1,14 +1,13 @@
-# Binaries
-/bit
+# Rust build artifacts
+/target/
 /bin/
 /dist/
-*.exe
-*.out
+**/*.rs.bk
 
-# Test and coverage
-*.test
-coverage.out
-coverage.html
+# Frontend dependencies (web/dist is built into the binary; keep node_modules out of git)
+web/node_modules/
+web/dist/
+*.tsbuildinfo
 
 # Local runtime state & secrets
 .bit/

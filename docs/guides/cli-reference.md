@@ -1,81 +1,102 @@
 # CLI Reference
 
-Global flags work on every subcommand:
+`bit` supports both **minimal daily ergonomics** (`ls`, `add`, `get`, `start`, `stop`, `rm`, `find`, `watch`, `serve`, `mcp`, `status`) and **1:1 qBittorrent/mainstream control commands** across all profiles.
 
-| Flag | Description |
-| --- | --- |
-| `--config <path>` | Config YAML path (defaults to `$BIT_CONFIG` or `~/.config/bit/config.yaml`) |
-| `-p, --profile <name>` | Target backend profile (use `all` on `list`/`status` to aggregate) |
-| `--json` | Pretty-printed JSON output |
-| `--jsonl` | Newline-delimited JSON output (ideal for pipes and streaming) |
-| `--fields <a,b,c>` | Keep only selected fields in JSON/JSONL output to reduce LLM tokens |
-| `--compact` | Emit compact summaries for `list` |
-| `-q, --quiet` | Emit hashes/IDs only |
+## Global Flags
 
-## Exit Codes
+| Flag | Env | Description |
+|---|---|---|
+| `--config <path>` | `BIT_CONFIG` | Config YAML path (default `~/.config/bit/config.yaml`) |
+| `-p, --profile <name>` | `BIT_PROFILE` | Target backend profile (`all` supported by `ls`, `status`, `cross-seed`) |
+| `--json` | — | Pretty-printed JSON output |
+| `--jsonl` | — | Newline-delimited JSON stream (one object per line) |
+| `--fields <a,b,c>` | — | Project selected JSON keys (supports dot notation, implies JSON) |
+| `--compact` | — | Minimal context-efficient JSON fields for AI agents |
+| `-q, --quiet` | — | Minimal output (hashes only for `ls`/`add`) |
 
-- `0`: Success
-- `1`: General or backend error
-- `3`: Resource not found
-- `4`: Blocked by BEP 27 PT whitelist guard
-- `5`: Destructive operation requires `--confirm`
-- `6`: Authentication failed
-- `7`: Local `bit daemon` unreachable
+## Semantic Exit Codes
 
-## Key Commands
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | General / validation / backend error |
+| `3` | Resource or torrent not found (`NOT_FOUND`) |
+| `4` | Blocked by BEP 27 PT whitelist guard (`PT_WHITELIST_BLOCKED`) |
+| `5` | Destructive action requires `--confirm` (`CONFIRMATION_REQUIRED`) |
+| `6` | Authentication failed (`AUTH_FAILED`) |
+| `7` | Local `bit serve` daemon unreachable (`DAEMON_UNREACHABLE`) |
+
+## Minimal Daily Commands
 
 ```bash
-# Start built-in BitTorrent engine + HTTP Range streamer (+ optional MCP HTTP)
-bit daemon
-bit daemon --with-mcp --mcp-addr 127.0.0.1:19091
+bit serve                                    # Start Rust engine + embedded Web UI + /api/v1 + /api/v2 + /mcp
+bit status                                   # Global transfer speeds & profile health
+bit ls [--state downloading] [--json]        # List torrents (alias: list)
+bit get <hash> [--include all]               # Inspect metadata, files, trackers, peers, pieces, webseeds
+bit add <magnet|url|file.torrent> [--paused] # Smart-routed add with BEP 27 PT guard
+bit start <hash...>                          # Start / resume (alias: resume)
+bit stop <hash...>                           # Stop / pause (alias: pause)
+bit rm <hash...> [--delete-files --confirm]  # Safe remove with --dry-run & H&R/protected-tag warnings
+bit find "Dune 2024" --prefer-resolution 2160p --freeleech
+bit watch <hash> --target 1.0 --jsonl        # Stream live progress until complete or timeout
+bit mcp --transport stdio                    # Run MCP server (or --transport http --listen 127.0.0.1:19091)
+```
 
-# Check profiles & health
-bit profiles
-bit doctor
-bit status
-bit whitelist qbittorrent
+## Full 1:1 Control Commands
 
-# Search & rank across Prowlarr/Torznab/public indexers (+ optional qB plugins)
-bit search "Ubuntu 24.04" --min-seeders 5
-bit search "Dune 2024" --prefer-res 2160p --prefer-source REMUX --freeleech --add-top
-
-# Add, list, inspect, stream, and watch progress
-bit add "magnet:?xt=urn:btih:..." --category iso --sequential
-bit list --all-profiles --compact --json --fields hash,name,state,progress_pct,dl_speed
-bit get <hash> --files --trackers --peers --pieces --stream-url
-bit stream <hash> --file 0
-bit watch <hash> --jsonl --until-complete
-
-# Full qBittorrent-aligned controls
-bit start <hash...>
-bit stop <hash...>
+```bash
+# Maintenance & queue
 bit recheck <hash...>
 bit reannounce <hash...>
-bit file-prio <hash> --indices 0,2 --priority skip
-bit queue top <hash>
-bit limit <hash> --dl 5242880 --up 2097152 --ratio 2.0 --seed-time 1440
-bit toggle <hash> --sequential --first-last --super-seeding
-bit move <hash> --to /mnt/storage/movies
-bit rename <hash> --name "New Display Name"
-bit categories create movies --save-path /data/movies
-bit tags add pt,hr <hash>
-bit speed set --dl 20971520 --up 10485760
+bit queue <top|up|down|bottom> <hash...>
+
+# Files, streaming, export, relocation & rename
+bit files <hash>
+bit file-prio <hash> <idx1,idx2> <0|1|6|7|skip|normal|high|max>
+bit stream <hash> [file_index]               # HTTP 206 Range streaming URL (native/rqbit)
+bit export <hash> -o out.torrent
+bit move <target_dir> <hash...>
+bit rename <hash> "New Display Name"
+bit rename-file <hash> old/path.mkv new/path.mkv
+bit rename-folder <hash> old_dir new_dir
+
+# Trackers, peers, pieces, webseeds
+bit trackers list <hash>
+bit trackers add <hash> <url...>
+bit trackers edit <hash> <old_url> <new_url>
+bit trackers remove <hash> <url...>
+bit peers list <hash>
+bit peers add <hash> <ip:port...>
+bit peers ban <ip:port...>
+bit pieces <hash> [--hashes]
+bit webseeds <hash>
+
+# Limits, flags, categories, tags, preferences, logs
+bit limit <hash...> --dl 2097152 --up 1048576 --ratio 2.0 --seeding-time 10080
+bit toggle <hash...> --sequential true --first-last true --auto-tmm true --super-seeding false --force-start false
+bit cat list | create <name> [save_path] | edit <name> <save_path> | remove <names...> | set <cat> <hashes...>
+bit tag list | create <tags...> | delete <tags...> | add <tag> <hashes...> | remove <tag> <hashes...>
+bit speed set --dl 10485760 --up 5242880
 bit speed alt-toggle
 bit prefs get
-bit logs --limit 50
+bit prefs set '{"max_active_downloads": 5}' --confirm
+bit logs [--peers] [--limit 50]
 
-# Safe deletion with H&R / protected-tag preview
-bit remove <hash> --delete-files --dry-run
-bit remove <hash> --delete-files --confirm
-
-# Offline .torrent inspection, PT/BD compliance audit, creation, and cross-seed planning
-bit meta inspect release.torrent
-bit meta audit /path/to/Movie.2160p.UHD.BDMV
-bit meta create /path/to/Movie.2160p.UHD.BDMV -o release.torrent --private --source TRACKER --tracker https://pt.example.org/announce
-bit cross-seed plan
-
-# RSS automation
+# Search plugins & RSS
+bit plugins list | install <urls...> | uninstall <names...> | enable <names...> | disable <names...> | update
 bit rss list
-bit rss run --dry-run
-bit rss run --dry-run=false
+bit rss run [--apply]                        # Default dry-run; --apply enqueues matches
+bit rss remote-list | remote-add-feed <url> [path] | remote-remove <path> | remote-remove-rule <name>
+
+# PT / BD toolkit & diagnostics
+bit meta inspect <file.torrent|magnet>
+bit meta create <input> -o <out.torrent> --private --source TAG -t <announce_url>
+bit meta audit <file.torrent|release_dir>
+bit cross-seed plan
+bit profiles
+bit doctor
+bit whitelist [query]
+bit config init [--force]
+bit config show
+bit version
 ```

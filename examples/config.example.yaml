@@ -4,14 +4,14 @@
 default_profile: native
 
 profiles:
-  # Built-in pure-Go BitTorrent engine (standalone, zero external daemon needed).
+  # Built-in pure-Rust BitTorrent engine (librqbit, zero external daemon needed).
   # Private (BEP 27) torrents are automatically blocked here to protect PT accounts.
   native:
     kind: native
     url: http://127.0.0.1:19090
     save_path: ~/Downloads/bit
     data_dir: ~/.local/share/bit
-    description: Built-in native engine for public BT, Linux ISOs, and HTTP streaming
+    description: Built-in Rust engine for public BT, Linux ISOs, and HTTP 206 streaming
 
   # PT-whitelisted primary qBittorrent (auto-detects v4 pause/resume vs v5 stop/start)
   pt-qb:
@@ -45,7 +45,7 @@ profiles:
   #   username: user
   #   password: ${RTORRENT_PASSWORD}
 
-  # Optional rqbit / aria2 (non-PT-whitelisted)
+  # Optional external rqbit / aria2 (non-PT-whitelisted)
   # local-rqbit:
   #   kind: rqbit
   #   url: http://127.0.0.1:3030
@@ -75,7 +75,7 @@ routing_rules:
     target_profile: pt-qb
     assign_category: pt
 
-# Aggregated search sources (Torznab / Prowlarr / Jackett / Public)
+# Aggregated search sources (Prowlarr / Torznab / Jackett / Public)
 indexers:
   - name: prowlarr
     type: prowlarr
@@ -121,7 +121,6 @@ rss_rules:
 
 daemon:
   listen_addr: 127.0.0.1:19090
-  socket_path: ~/.local/share/bit/bitd.sock
   state_dir: ~/.local/share/bit
   download_dir: ~/Downloads/bit
   torrent_port: 42069

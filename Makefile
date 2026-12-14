@@ -1,31 +1,30 @@
-BINARY := bit
-MODULE := github.com/Boulea7/bit
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "0.1.0-dev")
-COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "none")
-DATE    ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
-LDFLAGS := -s -w -X $(MODULE)/internal/cli.Version=$(VERSION) -X $(MODULE)/internal/cli.Commit=$(COMMIT) -X $(MODULE)/internal/cli.BuildDate=$(DATE)
+.PHONY: web build build-release test fmt fmt-check clippy check install clean
 
-.PHONY: build install test test-race vet fmt clean check
+web:
+	cd web && (pnpm install --frozen-lockfile || pnpm install) && pnpm build
 
-build:
-	go build -ldflags "$(LDFLAGS)" -o bin/$(BINARY) ./cmd/bit
+build: web
+	cargo build -p bit-cli
 
-install:
-	go install -ldflags "$(LDFLAGS)" ./cmd/bit
+build-release: web
+	cargo build --release -p bit-cli
 
 test:
-	go test -v ./...
-
-test-race:
-	go test -race -count=1 ./...
-
-vet:
-	go vet ./...
+	cargo test --workspace
 
 fmt:
-	gofmt -s -w .
+	cargo fmt --all
 
-check: fmt vet test-race
+fmt-check:
+	cargo fmt --all -- --check
+
+clippy:
+	cargo clippy --workspace --all-targets -- -D warnings
+
+check: fmt-check clippy test
+
+install: web
+	cargo install --path crates/bit-cli
 
 clean:
-	rm -rf bin dist coverage.out coverage.html
+	cargo clean

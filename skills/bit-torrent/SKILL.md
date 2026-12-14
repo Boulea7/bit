@@ -1,52 +1,38 @@
 ---
 name: bit-torrent
-description: Search, inspect, audit, download, stream, and manage BitTorrent and Private Tracker (PT/BD) tasks using the `bit` CLI or MCP server. Supports the built-in native engine plus qBittorrent (v4/v5), Transmission, Deluge, rTorrent, rqbit, and aria2 with automatic PT whitelist safety and passkey redaction.
+description: Search, inspect, download, stream, audit, and manage torrents across native Rust librqbit and external qBittorrent, Transmission, Deluge, rTorrent, rqbit, and aria2 backends using the `bit` CLI or MCP server with strict PT/BD compliance guardrails.
 ---
 
-# bit — Agent-Native BitTorrent Workflow Skill
+# Using `bit` Safely as an AI Agent
 
-Use `bit` via MCP tools (`bit mcp`) when configured, or fall back to structured JSON CLI commands (`bit --json ...`).
+Use `bit` (either via its 18 MCP tools or `--json` / `--fields` CLI flags) to manage BitTorrent downloads, search Prowlarr/Torznab/public indexers, run RSS rules, stream media over HTTP 206, and handle PT/Blu-ray compliance safely.
 
-## Core Safety Rules
-1. **Never bypass PT client whitelists or spoof PeerID/User-Agent.** `bit` automatically blocks `info.private == 1` torrents on non-whitelisted engines (`native`, `rqbit`, `aria2`) and routes them to configured PT-whitelisted profiles (`qbittorrent`, `transmission`, `deluge`, `rtorrent`). Only pass `--allow-private-native` for self-hosted trackers without client whitelists.
-2. **Never expose tracker passkeys or API keys.** `bit` redacts passkeys automatically. When adding a hit from `bit_search`, pass its opaque `search_result_id` to `bit_add_torrent` rather than extracting raw secret URLs.
-3. **Always preview destructive deletes.** Run `bit remove --dry-run` (or `bit_remove_torrents(dry_run=true)`) before deleting local files or torrents tagged `hr`, `keep`, or `pt-perm`, and require explicit user approval before passing `--confirm` / `confirm=true`.
-4. **Never hardlink cross-seed incomplete torrents.** Run `bit cross-seed plan` first; only cross-seed 100% completed torrents, add the target `.torrent` paused, and `recheck` to 100% before starting.
+## Non-Negotiable Safety Rules
 
-## Common Agent Workflows
+1. **Respect the PT Whitelist Guard**: Never bypass `PT_WHITELIST_BLOCKED` (`--allow-private-native`) for real private trackers. Private torrents (`info.private == 1`) must go to configured PT-whitelisted profiles (`qbittorrent`, `transmission`, `deluge`, `rtorrent`). Never spoof PeerID or User-Agent.
+2. **Never Echo Passkeys or API Keys**: Use opaque `search_result_id` handles returned by `bit_search` when calling `bit_add_torrent`. Never paste raw tracker passkeys or indexer API keys into chat output.
+3. **Preview Before Destructive Deletions**: Always call `bit_remove_torrents(dry_run=true)` or `bit rm --dry-run` first when `delete_files=true` or when torrents may be under H&R / `hr` / `keep` / `pt-perm` protection. Require explicit user confirmation before passing `confirm=true` / `--confirm`.
+4. **Keep Context Small**: Pass `compact=true` (`--compact`) and `limit` on list queries; request `include` sections selectively (`properties`, `files`, `trackers`, `peers`, `pieces`, `webseeds`) only for the specific hash under investigation.
 
-### 1. Check Status & Health
-```bash
-bit --json status
-bit --json doctor
-```
-Or MCP: `bit_status`, `bit_profiles`.
+## Core Workflows
 
-### 2. Search, Rank & Enqueue
-```bash
-bit --json search "Dune 2024" --prefer-res 2160p --prefer-source REMUX --min-seeders 5 --limit 10
-bit --json add "<magnet-or-torrent>" --category movies --tags 4k
-```
-Or MCP: call `bit_search`, present top ranked hits with resolution/source/HDR/audio/size/seeders/freeleech, then call `bit_add_torrent(search_result_id="sr_1")`.
+### 1. Search → Rank → Safe Enqueue
+- MCP: Call `bit_search(query=..., prefer_resolution=..., prefer_source=..., freeleech_only=...)`, present top ranked candidates (size, seeders, HDR/audio tags, Freeleech), then call `bit_add_torrent(search_result_id="sr_N", ...)`.
+- CLI: `bit find "Dune 2024" --prefer-resolution 2160p --freeleech --json --fields search_result_id,title,size,seeders,score`
 
-### 3. Monitor Progress Without Token-Burning Loops
-```bash
-bit --json --compact --fields hash,name,state,progress_pct,dl_speed,eta list --all-profiles
-bit --jsonl watch <hash> --until-complete --interval 5s
-```
-Or MCP: `bit_list_torrents(compact=true)` and `bit_wait_progress(hash=..., timeout_sec=30)`.
+### 2. Monitor & Triage Stalled Torrents
+- Check global health: `bit_status` / `bit status --json`
+- List stalled/error tasks: `bit_list_torrents(profile="all", state="stalled", compact=true)`
+- Inspect tracker errors & peers: `bit_inspect_torrent(profile=..., hash=..., include=["trackers", "peers", "pieces"])`
 
-### 4. Inspect & Audit PT / Blu-ray Releases
-```bash
-bit --json meta audit /path/to/release_or_file.torrent
-bit --json meta create /path/to/BDMV_Folder -o release.torrent --private --source TRACKER --tracker https://tracker.example/announce
-```
+### 3. PT / Blu-ray Pre-Upload Audit & Creation
+- Audit folder or `.torrent`: `bit_inspect_or_audit_meta(target="/path/to/release", audit=true)` (checks BDMV/CERTIFICATE integrity, piece size ladder, and `.DS_Store`/junk files).
+- Create compliant `.torrent`: `bit_create_torrent(input_path=..., output_path=..., trackers=[...], private=true, source="TRACKER")`
 
-### 5. Control Files, Limits, Categories, Tags, and RSS
-```bash
-bit --json files <hash>
-bit --json file-prio <hash> --indices 2,3 --priority skip
-bit --json toggle <hash> --sequential --first-last
-bit --json limit <hash> --dl 5242880 --ratio 2.0
-bit --json rss run --dry-run
-```
+### 4. Safe Hardlink Cross-Seeding
+- Plan candidates: `bit_plan_cross_seed(profile="all")` — never hardlink tasks below 100% completion.
+- Add paused → hash recheck to 100% → start.
+
+### 5. Embedded Full-Stack Web UI & qB WebAPI v2 Façade
+- Start all-in-one daemon: `bit serve --listen 127.0.0.1:19090`
+- Serves React+Tailwind Web UI at `/`, REST API + SSE + HTTP 206 Range streaming at `/api/v1/*`, drop-in qBittorrent WebAPI v2 compat at `/api/v2/*` (usable by Sonarr/Radarr/Autobrr), and Streamable HTTP MCP at `/mcp`.

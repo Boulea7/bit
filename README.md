@@ -1,134 +1,139 @@
 # bit
 
-[中文文档](README.zh-CN.md)
+[![CI](https://github.com/Boulea7/bit/actions/workflows/ci.yml/badge.svg)](https://github.com/Boulea7/bit/actions/workflows/ci.yml)
 
-**An Agent-native BitTorrent client, multi-backend control plane, CLI, and MCP server written in Go.**
+**`bit`** is an Agent-native BitTorrent client, **1:1 multi-backend control plane**, and **embedded full-stack Web UI** written in **Rust** (edition 2024) + **React / TypeScript / Tailwind CSS**.
 
-`bit` solves the core split in the BitTorrent ecosystem: standalone CLI engines work out of the box for public torrents but get rejected on strict Private Trackers (PT/BD), while thin MCP wrappers require an external client and miss search, routing, passkey hygiene, and full qBittorrent parity.
+One single compiled binary ships:
+- **Built-in pure-Rust BitTorrent engine** (`librqbit 9.1.0`) with session persistence, fastresume, dynamic rate limits, piece bitmaps, peer stats, and real **HTTP 206 Partial Content** media streaming.
+- **Full-stack embedded Web UI** (`bit serve` → `http://127.0.0.1:19090/`) compiled directly into the Rust binary via `rust-embed`, aligned 1:1 with qBittorrent's inspector workflow (piece map, files/priorities, trackers CRUD, peers add/ban, webseeds, limits/move/rename, search hub, RSS rules, PT/BD audit/create/cross-seed, profiles/doctor matrix, preferences, logs).
+- **Drop-in qBittorrent WebAPI v2 façade (`/api/v2/*`)** so Sonarr, Radarr, Lidarr, Autobrr, and third-party WebUIs can integrate directly.
+- **1:1 adapters for 6 external daemons**: qBittorrent (v4 & v5 auto-detected), Transmission, Deluge, rTorrent (XML-RPC), rqbit, and aria2.
+- **Minimal daily CLI + full 1:1 power CLI** with `--json`, `--jsonl`, `--fields`, `--compact`, and semantic exit codes.
+- **Spec-compliant MCP server** (`2025-03-26` & `2024-11-05`) over stdio and Streamable HTTP (`/mcp`) with **18 consolidated tools**, **4 resources**, and **4 prompts**.
+- **Strict PT & Blu-ray (BDMV / BD ISO) safety guardrails**: BEP 27 private-torrent auto-routing/blocking, zero PeerID/User-Agent spoofing, automatic passkey/API-key redaction, opaque `search_result_id` handles, and H&R/protected-tag deletion confirmations.
 
-`bit` combines a **built-in pure-Go BitTorrent engine** (`anacrolix/torrent` + HTTP Range streaming) with **full-parity adapters for PT-whitelisted daemons** (`qBittorrent v4/v5`, `Transmission`, `Deluge`, `rTorrent`, plus `rqbit` and `aria2`), behind one deterministic CLI and one token-efficient Model Context Protocol (MCP) server.
-
----
-
-## Key Capabilities
-
-- **Dual-Mode Engine & Smart Multi-Backend Routing**
-  - **Built-in Native Engine (`bit daemon`)**: Zero external dependencies for public BT, magnets, Linux ISOs, datasets, per-file priorities, rate limiters, persistent resume state, and live HTTP Range streaming.
-  - **Six External Client Adapters**:
-    - **qBittorrent WebUI API v2** (full parity: auto-detects v4 `pause/resume` vs v5 `stop/start`, cookie + v5.2 Bearer auth, files, trackers, peers, piece states, queue, limits, share limits, sequential, first/last piece, force-start, super-seeding, Auto-TMM, categories, tags, RSS, search plugins, preferences, logs).
-    - **Transmission RPC** (409 session-ID negotiation, labels, limits, queue, verify, reannounce, move, rename).
-    - **Deluge Web JSON-RPC** (cookie auth, labels, queue, limits, file priorities, move, recheck).
-    - **rTorrent XML-RPC** (`d.multicall2`, `f.multicall`, `t.multicall`, `load.raw_start`, categories, throttles).
-    - **rqbit HTTP REST API** (file selection + native HTTP stream URLs).
-    - **aria2 JSON-RPC 2.0** (secret token auth, active/waiting/stopped aggregation, speed limits).
-- **PT & Blu-ray (BDMV / BD ISO) Compliance Guardrails**
-  - **BEP 27 Private Torrent Guard**: Automatically blocks `info.private == 1` torrents from entering non-whitelisted engines (`native`, `rqbit`, `aria2`) and routes them to configured PT-whitelisted profiles (`qbittorrent`, `transmission`, `deluge`, `rtorrent`). Never spoofs PeerID or User-Agent.
-  - **Automatic Passkey & Secret Redaction**: Redacts tracker passkeys, Prowlarr/Jackett API keys, and Basic Auth credentials across CLI outputs, MCP tool responses, logs, and errors.
-  - **Offline Metadata, Creation & PT/BD Auditor (`bit meta`)**: Pure-Go Bencode parser/creator with PT/BD piece-size ladder (16 MiB / 32 MiB), `BDMV`/`CERTIFICATE` structure verification, OS junk file detection (`.DS_Store`, `Thumbs.db`), and safe hardlink `cross-seed plan`.
-  - **Destructive Action Confirmation Gate**: `bit remove` and `bit_remove_torrents` support `--dry-run`, flag H&R / protected tags (`hr`, `keep`, `pt-perm`), and require explicit confirmation before deleting files or protected torrents.
-- **One-Stop Resource Discovery & Automation**
-  - Parallel search across **Prowlarr**, **Torznab / Jackett**, **qBittorrent search plugins**, **TorrentCSV**, **Bitmagnet**, and **Nyaa**, with infohash deduplication.
-  - Built-in media release parser & ranker (2160p/1080p, BDMV/BD-ISO/REMUX/BluRay/WEB-DL, HEVC/AV1/AVC, DoVi/HDR10+, TrueHD Atmos/DTS-HD MA, freeleech, seeder health).
-  - Secret-isolated MCP search-to-add flow (`search_result_id` lets agents enqueue private indexer hits without ever seeing raw API keys or passkeys).
-  - Local qBittorrent-compatible **RSS auto-download rule engine** (plus remote qBittorrent RSS management).
-- **Agent-First Interfaces**
-  - **CLI**: `--json`, `--jsonl`, `--fields` projection, `--compact`, `--quiet`, structured exit codes, and streaming `bit watch` events.
-  - **MCP Server (`bit mcp`)**: 17 consolidated tools, 4 MCP Resources, 4 MCP Prompts over **stdio** and **Streamable HTTP**.
-  - **Ready-to-Install Agent Skill**: Included in [`skills/bit-torrent/SKILL.md`](skills/bit-torrent/SKILL.md).
+English | [简体中文](./README.zh-CN.md)
 
 ---
 
-## Research & Architecture Reports
+## Research Reports Included
 
-This repository includes four in-depth technical reports documenting the ecosystem audit, client capability parity, PT/BD rules, and `bit`'s architecture:
+This repository contains four full research and architecture reports grounded in 2026 ecosystem verification:
 
-1. [01 — Existing Agent / MCP / CLI Torrent Landscape & Gap Analysis](docs/research/01-existing-agent-torrent-landscape.md)
-2. [02 — Mainstream BitTorrent Clients & Full Capability Parity Matrix](docs/research/02-mainstream-clients-capability-matrix.md)
-3. [03 — PT & Blu-ray (BDMV / BD ISO) Tracker Whitelist & Compliance Guide](docs/research/03-pt-and-bd-tracker-compliance-guide.md)
-4. [04 — `bit` Agent-Native Architecture & Design Specification](docs/research/04-agent-native-architecture-and-spec.md)
+1. **[01 — Existing Agent-Friendly Torrent Ecosystem Survey](./docs/research/01-existing-agent-torrent-landscape.md)**: Analysis of existing MCP servers, CLI wrappers, and open-source clients, plus the 8 core gaps.
+2. **[02 — Mainstream BitTorrent Clients 1:1 Capability Matrix](./docs/research/02-mainstream-clients-capability-matrix.md)**: 48-feature matrix covering qBittorrent, Transmission, Deluge, rTorrent/ruTorrent, BiglyBT, PicoTorrent, rqbit, aria2, Tixati, and μTorrent.
+3. **[03 — Private Tracker (PT) & Blu-ray (BDMV / BD ISO) Compliance Guide](./docs/research/03-pt-and-bd-tracker-compliance-guide.md)**: NexusPHP/UNIT3D/Gazelle whitelists, PeerID/UA rules, `libtorrent 1.2 vs 2.0`, BDMV/BD ISO piece ladders, H&R rules, and safe hardlink cross-seeding.
+4. **[04 — `bit` Rust Full-Stack Architecture & Specification](./docs/research/04-agent-native-architecture-and-spec.md)**: Crate topology, canonical `Backend` trait, security isolation model, and API/MCP specs.
 
-Additional guides:
-- [CLI Reference](docs/guides/cli-reference.md)
-- [MCP Integration Guide](docs/guides/mcp-integration.md)
-- [PT & BD Multi-Backend Workflow Guide](docs/guides/pt-workflow.md)
-
----
-
-## Installation
-
-Requires Go 1.24+.
-
-```bash
-git clone https://github.com/Boulea7/bit.git
-cd bit
-make build
-./bin/bit version
-```
-
-Or install into `$GOPATH/bin`:
-
-```bash
-make install
-```
+Additional guides & agent assets:
+- [CLI Reference](./docs/guides/cli-reference.md)
+- [MCP Integration Guide](./docs/guides/mcp-integration.md)
+- [PT & Blu-ray Multi-Backend Workflow](./docs/guides/pt-workflow.md)
+- [Agent Skill (`skills/bit-torrent/SKILL.md`)](./skills/bit-torrent/SKILL.md)
+- [Example Config (`examples/config.example.yaml`)](./examples/config.example.yaml)
 
 ---
 
 ## Quick Start
 
-### 1. Standalone Public BT (Zero External Client Required)
+### Build From Source (Web UI + Rust Single Binary)
+
+Requires Node.js 20+, `pnpm`, and Rust 1.85+ (edition 2024).
 
 ```bash
-# Terminal 1: Start built-in native BitTorrent engine + HTTP Range streamer
-bit daemon
+git clone https://github.com/Boulea7/bit.git
+cd bit
 
-# Terminal 2: Add a public torrent or magnet, monitor progress, or stream
-bit add "magnet:?xt=urn:btih:..." --sequential
-bit list --compact
-bit watch <hash> --jsonl --until-complete
-bit stream <hash> --file 0
+# Build embedded React Web UI (web/dist) and compile the single `bit` binary
+make build
+# Or optimized release binary:
+make build-release
 ```
 
-### 2. Multi-Backend PT/BD Setup
-
-Copy [`examples/config.example.yaml`](examples/config.example.yaml) to `~/.config/bit/config.yaml` (or run `bit config init`), configure your `pt-qb` / `nas-tr` / `prowlarr` credentials via environment variables, and verify:
+### 1. Start the Full-Stack Server (Web UI + Native Engine + APIs + MCP)
 
 ```bash
-bit doctor
-bit whitelist
-bit search "Dune 2024" --prefer-res 2160p --prefer-source REMUX --freeleech
-bit meta audit /path/to/release.torrent
+./target/debug/bit serve --listen 127.0.0.1:19090
+```
+
+This starts everything in one process:
+- **Web UI**: `http://127.0.0.1:19090/`
+- **Control Plane REST & SSE**: `http://127.0.0.1:19090/api/v1/status`
+- **HTTP 206 Range Streaming**: `http://127.0.0.1:19090/api/v1/stream/native/<hash>/<file_idx>`
+- **qBittorrent WebAPI v2 Compat**: `http://127.0.0.1:19090/api/v2/app/webapiVersion`
+- **MCP Streamable HTTP**: `http://127.0.0.1:19090/mcp`
+
+### 2. Minimal Daily CLI
+
+```bash
+bit config init                                       # Generate ~/.config/bit/config.yaml
+bit status                                            # Global speed & profile health
+bit ls --json --fields hash,name,progress,state       # Projected JSON for scripts/agents
+bit add "magnet:?xt=urn:btih:..." --category linux    # Smart-routed add with PT guard
+bit get <hash> --include files,trackers,pieces        # Full torrent inspection
+bit find "Dune 2024" --prefer-resolution 2160p --freeleech
+bit watch <hash> --target 1.0 --jsonl                 # Stream progress events
+bit rm <hash> --delete-files --dry-run                # Preview H&R & protected tags first
+bit rm <hash> --delete-files --confirm                # Confirmed deletion
+bit stream <hash> 0                                   # Get HTTP 206 stream URL
 ```
 
 ### 3. Connect an AI Agent via MCP
 
-See [`examples/mcp-client-config.json`](examples/mcp-client-config.json) and [MCP Integration Guide](docs/guides/mcp-integration.md):
+Add to Claude Desktop, Cursor, Codex, or Antigravity (`examples/mcp-client-config.json`):
 
-```bash
-# Stdio (for Claude Code, Codex, Cursor, Antigravity)
-bit mcp --transport stdio
-
-# Streamable HTTP
-bit mcp --transport http --addr 127.0.0.1:19091
+```json
+{
+  "mcpServers": {
+    "bit": {
+      "command": "bit",
+      "args": ["mcp", "--transport", "stdio"],
+      "env": {
+        "BIT_CONFIG": "~/.config/bit/config.yaml"
+      }
+    }
+  }
+}
 ```
+
+Or connect via Streamable HTTP at `http://127.0.0.1:19090/mcp` while `bit serve` is running.
 
 ---
 
-## Verification
+## Architecture & Workspace Layout
 
-```bash
-make check   # gofmt + go vet + go test -race ./...
+```text
+bit/
+├── Cargo.toml                 # Rust 2024 workspace (8 crates)
+├── web/                       # React 19 + TypeScript + Tailwind v4 + Vite 6 Web UI
+├── crates/
+│   ├── bit-core/              # Canonical 1:1 types, Backend trait, bencode, torrentmeta, release parser, redact, config, ptguard
+│   ├── bit-engine/            # Native pure-Rust engine wrapping librqbit 9.1.0 + JSON sidecar metadata + FileStream
+│   ├── bit-adapters/          # qBittorrent v4/v5, Transmission, Deluge, rTorrent, rqbit, aria2, BitRemoteClient
+│   ├── bit-discover/          # Parallel search aggregator (Prowlarr/Torznab/qB/public) + SearchCache + RSS rules
+│   ├── bit-router/            # Smart PT/BD router, multi-profile pool, H&R delete preview, cross-seed planner
+│   ├── bit-mcp/               # MCP 2025-03-26 / 2024-11-05 server (18 tools, 4 resources, 4 prompts)
+│   ├── bit-server/            # Axum server embedding web/dist + /api/v1 + /api/v2 (qB compat) + /mcp
+│   └── bit-cli/               # `bit` binary: minimal daily CLI + full 1:1 power commands
+├── docs/                      # Research reports (01–04) & guides
+├── skills/bit-torrent/        # Agent Skill (SKILL.md)
+└── examples/                  # Starter YAML & MCP configs
 ```
 
-The test suite verifies:
-- Live loopback BitTorrent P2P transfer with the built-in native engine (`internal/engine`)
-- Local daemon bearer auth and HTTP 206 Range streaming (`internal/daemon`)
-- Contract tests for all 6 external client adapters (`qbittorrent` v4 & v5, `transmission` 409 handshake, `deluge`, `rtorrent` XML-RPC, `rqbit`, `aria2`)
-- Pure-Go Bencode, `.torrent` creation, BDMV/PT compliance audit, passkey redaction, and release parser
-- Parallel Torznab/TorrentCSV search aggregation, RSS auto-download deduplication, and multi-backend PT routing
-- End-to-end CLI and MCP (stdio + Streamable HTTP) integration tests
+## Non-Negotiable PT / Security Rules
 
----
+1. **Zero PeerID / User-Agent Spoofing**: `bit`'s built-in engine identifies honestly as `bit/0.2`. Private torrents (`info.private == 1` or passkey URLs) are blocked on non-whitelisted engines (`native`, `rqbit`, `aria2`) by default and automatically routed to configured PT-whitelisted backends (`qbittorrent`, `transmission`, `deluge`, `rtorrent`).
+2. **Passkey & API Key Redaction**: Passkeys in announce URLs, path segments, HTTP Basic Auth, and magnet trackers are scrubbed automatically across CLI, Web UI, REST API, logs, and MCP responses. `bit_search` returns opaque `search_result_id` handles so private indexer secrets never enter LLM context.
+3. **Destructive Action Confirmation**: Removing local files (`delete_files=true`), deleting torrents tagged `hr` / `keep` / `pt-perm`, or modifying daemon preferences requires explicit preview and confirmation.
+
+## Development & Verification
+
+```bash
+make web      # Build React Web UI into web/dist
+make check    # cargo fmt --check && cargo clippy -D warnings && cargo test --workspace
+```
 
 ## License
 
-[MIT](LICENSE)
+MIT

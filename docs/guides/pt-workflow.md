@@ -4,7 +4,7 @@ This guide outlines a safe production layout combining `bit` with whitelisted PT
 
 ## Recommended Multi-Profile Topology
 
-1. **`native` (built-in `bit daemon`)**: Handles public BT, Linux ISOs, open datasets, and quick HTTP Range streaming with zero external setup.
+1. **`native` (built-in Rust `bit serve` / `librqbit`)**: Handles public BT, Linux ISOs, open datasets, and instant HTTP 206 Range streaming with zero external setup.
 2. **`pt-qb` (official vanilla qBittorrent v4.6 / v5.x)**: Primary PT workhorse for general private trackers, RSS, and *arr automation. Disable Anonymous Mode and pin your version to your trackers' whitelist intersection.
 3. **`nas-tr` (Transmission 4.x) or `box-rt` (rTorrent)**: Low-memory archival seeding for large 4K UHD BDMV / BD ISO collections (40–100+ GB per release).
 
@@ -15,7 +15,7 @@ Configure `routing_rules` in `~/.config/bit/config.yaml`:
 - Other private torrents → `pt-qb`
 - Public torrents → `native`
 
-If an agent or script accidentally passes `--profile native` for a private `.torrent`, `bit` blocks the request (`PT_WHITELIST_BLOCKED`, exit code `4`) and lists configured whitelisted profiles.
+If an agent or script accidentally passes `-p native` for a private `.torrent`, `bit` blocks the request (`PT_WHITELIST_BLOCKED`, exit code `4`) and lists configured whitelisted profiles.
 
 ## Pre-Upload & Pre-Seed Compliance Checklist
 
@@ -38,10 +38,10 @@ bit meta audit /tmp/film.torrent
 
 ```bash
 # Verify 100% completion across seeding library (never hardlink incomplete tasks)
-bit cross-seed plan --profile pt-qb
+bit -p pt-qb cross-seed plan
 
 # Add target tracker .torrent in paused state, verify hash to 100%, then start
-bit --profile pt-qb add /path/to/second-tracker.torrent --save-path /data/cross-seed/target --paused
-bit --profile pt-qb recheck <hash>
-bit --profile pt-qb start <hash>
+bit -p pt-qb add /path/to/second-tracker.torrent --save-path /data/cross-seed/target --paused
+bit -p pt-qb recheck <hash>
+bit -p pt-qb start <hash>
 ```

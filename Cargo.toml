@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bit-core",
+    "crates/bit-engine",
+    "crates/bit-adapters",
+    "crates/bit-discover",
+    "crates/bit-router",
+    "crates/bit-mcp",
+    "crates/bit-server",
+    "crates/bit-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+bit-core = { path = "crates/bit-core" }
+bit-engine = { path = "crates/bit-engine" }
+bit-adapters = { path = "crates/bit-adapters" }
+bit-discover = { path = "crates/bit-discover" }
+bit-router = { path = "crates/bit-router" }
+bit-mcp = { path = "crates/bit-mcp" }
+bit-server = { path = "crates/bit-server" }
+
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "multipart"] }
+base64 = "0.23"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+dirs = "6"
+futures = "0.3"
+hex = "0.4"
+http = "1"
+librqbit = { version = "9.1.0", default-features = true }
+mime_guess = "2"
+quick-xml = { version = "0.38", features = ["serialize"] }
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.13", features = ["json", "cookies", "multipart", "query", "form"] }
+rust-embed = "8.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["io"] }
+tower-http = { version = "0.7", features = ["cors", "trace"] }
+tracing = "0.1"
+url = "2"
+urlencoding = "2"
+walkdir = "2"
+tempfile = "3"
