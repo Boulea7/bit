@@ -45,6 +45,13 @@ profiles:
   #   username: user
   #   password: ${RTORRENT_PASSWORD}
 
+  # Optional BiglyBT (XMWebUI Transmission-RPC)
+  # biglybt:
+  #   kind: biglybt
+  #   url: http://127.0.0.1:9091/transmission/rpc
+  #   username: biglybt
+  #   password: ${BIGLYBT_PASSWORD}
+
   # Optional external rqbit / aria2 (non-PT-whitelisted)
   # local-rqbit:
   #   kind: rqbit
@@ -125,6 +132,50 @@ daemon:
   download_dir: ~/Downloads/bit
   torrent_port: 42069
   rss_poll_minutes: 15
+
+# Multi-client automation: Watch Folders, Bandwidth Schedule, Ratio Groups, Hooks, IP Blocklist
+watch_folders: []
+#  - name: downloads-inbox
+#    dir: ~/Downloads/watch
+#    target_profile: ""          # empty = automatic PT/BD smart routing
+#    category: watched
+#    tags: ["auto"]
+#    paused: false
+#    delete_after_add: false     # false archives processed .torrent to .added/
+#    enabled: true
+
+bandwidth_schedule:
+  enabled: false
+  start_hour: 9
+  start_minute: 0
+  end_hour: 23
+  end_minute: 0
+  days: [1, 2, 3, 4, 5]          # 0=Sun..6=Sat (empty = every day)
+  alt_download_limit: 524288     # 512 KiB/s
+  alt_upload_limit: 262144       # 256 KiB/s
+
+ratio_groups: []
+#  - name: public-2x-stop
+#    enabled: true
+#    min_ratio: 1.0
+#    max_ratio: 2.0
+#    min_seeding_minutes: 0
+#    max_seeding_minutes: 0
+#    categories: ["public"]
+#    action: pause               # pause | remove | tag:<name>
+
+hooks: []
+#  - name: agent-webhook
+#    enabled: true
+#    event: on_completed         # on_added | on_completed | on_error
+#    webhook_url: http://127.0.0.1:8787/torrent-event
+#    command: ""                 # optional shell command with $BIT_TORRENT_NAME
+
+blocklist:
+  enabled: false
+  file_path: ""                  # .p2p / eMule .dat / CIDR file
+  url: ""                        # optional remote blocklist URL
+  auto_update_hours: 24
 
 safety:
   enforce_pt_guard: true

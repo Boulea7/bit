@@ -1,4 +1,5 @@
 mod qb_compat;
+mod tr_compat;
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, Request, State};
@@ -9,7 +10,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use bit_core::config::{IndexerConfig, ProfileConfig, RoutingRule};
+use bit_core::config::{
+    BandwidthSchedule, BlocklistConfig, EventHook, IndexerConfig, ProfileConfig, RatioGroup,
+    RoutingRule, WatchFolderConfig,
+};
 use bit_core::ptguard;
 use bit_core::redact::redact_url;
 use bit_core::torrentmeta;
@@ -53,6 +57,7 @@ pub struct AppState {
 pub fn build_router(state: AppState) -> Router {
     let mcp_router = bit_mcp::http_router(state.mgr.clone());
     let qb_router = qb_compat::router(state.clone());
+    let tr_router = tr_compat::router(state.clone());
 
     let api_v1 = Router::new()
         .route("/health", get(handle_health))
@@ -103,6 +108,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/routing-rules/{name}", delete(handle_delete_routing_rule))
         .route("/indexers", post(handle_upsert_indexer))
         .route("/indexers/{name}", delete(handle_delete_indexer))
+        .route("/watch-folders", post(handle_upsert_watch_folder))
+        .route("/watch-folders/{name}", delete(handle_delete_watch_folder))
+        .route("/watch-folders/scan", post(handle_scan_watch_folders))
+        .route("/schedule", post(handle_set_schedule))
+        .route("/schedule/sync", post(handle_sync_schedule))
+        .route("/ratio-groups", post(handle_upsert_ratio_group))
+        .route("/ratio-groups/{name}", delete(handle_delete_ratio_group))
+        .route("/ratio-groups/run", post(handle_run_ratio_groups))
+        .route("/hooks", post(handle_upsert_hook))
+        .route("/hooks/{name}", delete(handle_delete_hook))
+        .route(
+            "/blocklist",
+            get(handle_get_blocklist).post(handle_set_blocklist),
+        )
+        .route("/blocklist/reload", post(handle_reload_blocklist))
+        .route("/blocklist/check", post(handle_check_blocklist))
+        .route("/presets/{profile}", post(handle_apply_preset))
         .route("/meta/inspect", post(handle_meta_inspect))
         .route("/meta/audit", post(handle_meta_audit))
         .route("/meta/create", post(handle_meta_create))
@@ -150,6 +172,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .nest("/api/v1", api_v1)
         .merge(qb_router)
+        .merge(tr_router)
         .merge(mcp_router)
         .layer(middleware::from_fn_with_state(state, auth_middleware))
         .fallback(serve_embedded_web)
@@ -166,7 +189,7 @@ async fn auth_middleware(State(st): State<AppState>, req: Request, next: Next) -
         return next.run(req).await;
     }
     let path = req.uri().path();
-    let protected = path.starts_with("/api/") || path == "/mcp";
+    let protected = path.starts_with("/api/") || path == "/mcp" || path == "/transmission/rpc";
     let exempt =
         path == "/api/v1/health" || path == "/api/v2/auth/login" || path == "/api/v2/auth/logout";
     if !protected || exempt {
@@ -178,6 +201,18 @@ async fn auth_middleware(State(st): State<AppState>, req: Request, next: Next) -
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(|t| t.trim() == st.auth_token)
+        .unwrap_or(false);
+    let basic_ok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Basic "))
+        .and_then(|b64| {
+            base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .ok()
+        })
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .and_then(|pair| pair.split_once(':').map(|(_, p)| p == st.auth_token))
         .unwrap_or(false);
     let hdr_ok = headers
         .get("x-bit-token")
@@ -192,7 +227,7 @@ async fn auth_middleware(State(st): State<AppState>, req: Request, next: Next) -
                 .any(|pair| pair.trim() == format!("SID={}", st.auth_token))
         })
         .unwrap_or(false);
-    if bearer_ok || hdr_ok || cookie_ok {
+    if bearer_ok || basic_ok || hdr_ok || cookie_ok {
         next.run(req).await
     } else {
         err_resp(BitError::auth_failed(
@@ -252,6 +287,7 @@ struct ListQuery {
     state: Option<String>,
     category: Option<String>,
     tag: Option<String>,
+    tracker: Option<String>,
     query: Option<String>,
     sort: Option<String>,
     reverse: Option<bool>,
@@ -264,6 +300,7 @@ async fn handle_list_torrents(State(st): State<AppState>, Query(q): Query<ListQu
         state: q.state,
         category: q.category,
         tag: q.tag,
+        tracker: q.tracker,
         query: q.query,
         sort: q.sort,
         reverse: q.reverse.unwrap_or(false),
@@ -318,11 +355,22 @@ async fn handle_torrent_detail(
 }
 
 #[derive(Deserialize)]
+struct BatchTorrentItem {
+    #[serde(default)]
+    filename: Option<String>,
+    data: String,
+}
+
+#[derive(Deserialize)]
 struct AddReq {
     profile: Option<String>,
     source: Option<String>,
+    #[serde(default)]
+    sources: Vec<String>,
     search_result_id: Option<String>,
     torrent_base64: Option<String>,
+    #[serde(default)]
+    torrents_base64: Vec<BatchTorrentItem>,
     filename: Option<String>,
     save_path: Option<String>,
     download_path: Option<String>,
@@ -349,6 +397,67 @@ struct AddReq {
 }
 
 async fn handle_add_torrent(State(st): State<AppState>, Json(req): Json<AddReq>) -> Response {
+    let batch_mode = !req.sources.is_empty() || !req.torrents_base64.is_empty();
+    if batch_mode {
+        let mut results = Vec::new();
+        let mut errors = Vec::new();
+        let base_opts = AddOptions {
+            save_path: req.save_path.clone(),
+            download_path: req.download_path.clone(),
+            category: req.category.clone(),
+            tags: req.tags.clone(),
+            paused: req.paused,
+            sequential: req.sequential,
+            first_last_piece_prio: req.first_last_piece_prio,
+            skip_checking: req.skip_checking,
+            auto_tmm: req.auto_tmm,
+            content_layout: req.content_layout.clone(),
+            download_limit: req.download_limit,
+            upload_limit: req.upload_limit,
+            ratio_limit: req.ratio_limit,
+            seeding_time_limit: req.seeding_time_limit,
+            allow_private_native: req.allow_private_native,
+            ..Default::default()
+        };
+        for src in req.sources.into_iter().filter(|s| !s.trim().is_empty()) {
+            let mut o = base_opts.clone();
+            o.source = Some(src.trim().to_string());
+            match st.mgr.add_torrent_smart(req.profile.as_deref(), o).await {
+                Ok(r) => results.push(r),
+                Err(e) => errors.push(json!({ "source": src, "error": e.message })),
+            }
+        }
+        for item in req.torrents_base64 {
+            match base64::engine::general_purpose::STANDARD.decode(&item.data) {
+                Ok(raw) => {
+                    let mut o = base_opts.clone();
+                    o.torrent_bytes = Some(raw);
+                    o.filename = item.filename.clone();
+                    match st.mgr.add_torrent_smart(req.profile.as_deref(), o).await {
+                        Ok(r) => results.push(r),
+                        Err(e) => errors.push(json!({
+                            "source": item.filename.unwrap_or_else(|| "torrent".into()),
+                            "error": e.message
+                        })),
+                    }
+                }
+                Err(e) => errors.push(json!({
+                    "source": item.filename.unwrap_or_else(|| "torrent".into()),
+                    "error": format!("invalid base64: {e}")
+                })),
+            }
+        }
+        if results.is_empty() && !errors.is_empty() {
+            return err_resp(BitError::backend(
+                errors[0]["error"].as_str().unwrap_or("batch add failed"),
+            ));
+        }
+        return Json(
+            json!({ "batch": true, "added": results.len(), "results": results, "errors": errors }),
+        )
+        .into_response();
+    }
+
     let mut source = req.source;
     if let Some(rid) = req.search_result_id {
         match st.mgr.search_cache().lookup(&rid) {
@@ -1057,6 +1166,185 @@ async fn handle_delete_indexer(
                 Ok(())
             })
             .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_upsert_watch_folder(
+    State(st): State<AppState>,
+    Json(wf): Json<WatchFolderConfig>,
+) -> Response {
+    if wf.name.trim().is_empty() || wf.dir.trim().is_empty() {
+        return err_resp(BitError::invalid_input(
+            "watch folder name and dir are required",
+        ));
+    }
+    let name = wf.name.clone();
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.watch_folders.retain(|w| w.name != name);
+                cfg.watch_folders.push(wf);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_delete_watch_folder(
+    State(st): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.watch_folders.retain(|w| w.name != name);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_scan_watch_folders(State(st): State<AppState>) -> Json<Value> {
+    Json(serde_json::to_value(st.mgr.scan_watch_folders(true).await).unwrap_or_default())
+}
+
+async fn handle_set_schedule(
+    State(st): State<AppState>,
+    Json(sched): Json<BandwidthSchedule>,
+) -> Response {
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.bandwidth_schedule = sched;
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_sync_schedule(State(st): State<AppState>) -> Response {
+    ok_or_err(st.mgr.evaluate_bandwidth_schedule().await)
+}
+
+async fn handle_upsert_ratio_group(
+    State(st): State<AppState>,
+    Json(rg): Json<RatioGroup>,
+) -> Response {
+    if rg.name.trim().is_empty() {
+        return err_resp(BitError::invalid_input("ratio group name is required"));
+    }
+    let name = rg.name.clone();
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.ratio_groups.retain(|g| g.name != name);
+                cfg.ratio_groups.push(rg);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_delete_ratio_group(
+    State(st): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.ratio_groups.retain(|g| g.name != name);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_run_ratio_groups(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+    let dry = body
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    ok_or_err(st.mgr.evaluate_ratio_groups(dry).await)
+}
+
+async fn handle_upsert_hook(State(st): State<AppState>, Json(hook): Json<EventHook>) -> Response {
+    if hook.name.trim().is_empty() || hook.event.trim().is_empty() {
+        return err_resp(BitError::invalid_input("hook name and event are required"));
+    }
+    let name = hook.name.clone();
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.hooks.retain(|h| h.name != name);
+                cfg.hooks.push(hook);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_delete_hook(
+    State(st): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    ok_or_err(
+        st.mgr
+            .mutate_and_save_config(|cfg| {
+                cfg.hooks.retain(|h| h.name != name);
+                Ok(())
+            })
+            .map(|_| json!({ "ok": true })),
+    )
+}
+
+async fn handle_get_blocklist(State(st): State<AppState>) -> Json<Value> {
+    Json(serde_json::to_value(st.mgr.blocklist_status()).unwrap_or_default())
+}
+
+async fn handle_set_blocklist(
+    State(st): State<AppState>,
+    Json(bl): Json<BlocklistConfig>,
+) -> Response {
+    if let Err(e) = st.mgr.mutate_and_save_config(|cfg| {
+        cfg.blocklist = bl;
+        Ok(())
+    }) {
+        return err_resp(e);
+    }
+    let cfg = st.mgr.config().blocklist;
+    if cfg.enabled && (!cfg.file_path.is_empty() || !cfg.url.is_empty()) {
+        ok_or_err(st.mgr.reload_blocklist().await)
+    } else {
+        Json(serde_json::to_value(st.mgr.blocklist_status()).unwrap_or_default()).into_response()
+    }
+}
+
+async fn handle_reload_blocklist(State(st): State<AppState>) -> Response {
+    ok_or_err(st.mgr.reload_blocklist().await)
+}
+
+async fn handle_check_blocklist(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+    let ip = body.get("ip").and_then(|v| v.as_str()).unwrap_or_default();
+    if ip.is_empty() {
+        return err_resp(BitError::invalid_input("ip is required"));
+    }
+    Json(json!({ "ip": ip, "blocked": st.mgr.check_blocklist_ip(ip) })).into_response()
+}
+
+async fn handle_apply_preset(
+    State(st): State<AppState>,
+    AxumPath(profile): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let preset = body
+        .get("preset")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    ok_or_err(
+        st.mgr
+            .apply_preset(Some(&profile), preset)
+            .await
+            .map(|applied| json!({ "ok": true, "preset": preset, "applied": applied })),
     )
 }
 
@@ -1790,5 +2078,29 @@ mod tests {
         assert_eq!(stream_res.status(), reqwest::StatusCode::PARTIAL_CONTENT);
         let chunk = stream_res.bytes().await.unwrap();
         assert_eq!(&chunk[..], &data[6..20]);
+
+        // 5. Drop-in Transmission RPC v17 façade roundtrip via our own TransmissionClient adapter
+        let tr_client = bit_adapters::transmission::TransmissionClient::new(
+            bit_adapters::transmission::TransmissionOptions {
+                profile: "tr-self".into(),
+                base_url: format!("http://{addr}"),
+                username: String::new(),
+                password: String::new(),
+                timeout_sec: 10,
+                insecure_tls: false,
+            },
+        )
+        .unwrap();
+        let tr_stats = tr_client.get_transfer_stats().await.unwrap();
+        assert_eq!(tr_stats.total_torrents, 1);
+        let tr_list = tr_client
+            .list_torrents(&ListFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(tr_list.len(), 1);
+        assert_eq!(tr_list[0].hash, meta.info_hash_v1);
+        let tr_files = tr_client.get_files(&meta.info_hash_v1).await.unwrap();
+        assert_eq!(tr_files.len(), 1);
+        assert_eq!(tr_files[0].path, "video.bin");
     }
 }

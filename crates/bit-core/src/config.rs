@@ -105,6 +105,100 @@ pub struct SafetyConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchFolderConfig {
+    pub name: String,
+    pub dir: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_profile: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub save_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default = "default_true")]
+    pub delete_after_add: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Time-of-day/day-of-week Alt-Speed (Turtle Mode) scheduler aligned with Transmission & qBittorrent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BandwidthSchedule {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_sched_start")]
+    pub start_hour: u8,
+    #[serde(default)]
+    pub start_minute: u8,
+    #[serde(default = "default_sched_end")]
+    pub end_hour: u8,
+    #[serde(default)]
+    pub end_minute: u8,
+    /// 0=Sun, 1=Mon, ..., 6=Sat. Empty means every day.
+    #[serde(default)]
+    pub days: Vec<u8>,
+    #[serde(default)]
+    pub alt_download_limit: i64,
+    #[serde(default)]
+    pub alt_upload_limit: i64,
+}
+
+/// ruTorrent-inspired reusable Ratio Groups with automated post-seed actions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RatioGroup {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub min_ratio: f64,
+    #[serde(default)]
+    pub max_ratio: f64,
+    #[serde(default)]
+    pub min_seeding_minutes: i64,
+    #[serde(default)]
+    pub max_seeding_minutes: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracker_domains: Vec<String>,
+    /// pause | remove | tag:<name>
+    #[serde(default = "default_ratio_action")]
+    pub action: String,
+}
+
+/// Deluge Execute / qBittorrent External Program / Transmission script-torrent-done + Agent Webhook.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventHook {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// on_added | on_completed | on_error
+    pub event: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub webhook_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+}
+
+/// Transmission / qBittorrent / BiglyBT IP filter blocklist configuration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BlocklistConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file_path: String,
+    #[serde(default = "default_blocklist_hours")]
+    pub auto_update_hours: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_profile_name")]
     pub default_profile: String,
@@ -118,6 +212,16 @@ pub struct Config {
     pub rss_feeds: Vec<RssFeed>,
     #[serde(default)]
     pub rss_rules: Vec<RssRule>,
+    #[serde(default)]
+    pub watch_folders: Vec<WatchFolderConfig>,
+    #[serde(default)]
+    pub bandwidth_schedule: BandwidthSchedule,
+    #[serde(default)]
+    pub ratio_groups: Vec<RatioGroup>,
+    #[serde(default)]
+    pub hooks: Vec<EventHook>,
+    #[serde(default)]
+    pub blocklist: BlocklistConfig,
     #[serde(default = "default_daemon")]
     pub daemon: DaemonConfig,
     #[serde(default = "default_safety")]
@@ -172,6 +276,11 @@ impl Default for Config {
             ],
             rss_feeds: Vec::new(),
             rss_rules: Vec::new(),
+            watch_folders: Vec::new(),
+            bandwidth_schedule: BandwidthSchedule::default(),
+            ratio_groups: Vec::new(),
+            hooks: Vec::new(),
+            blocklist: BlocklistConfig::default(),
             daemon: DaemonConfig {
                 listen_addr: default_listen_addr(),
                 state_dir,
@@ -284,7 +393,25 @@ impl Config {
         for rule in &mut self.routing_rules {
             rule.save_path = expand(&rule.save_path);
         }
+        for wf in &mut self.watch_folders {
+            wf.dir = expand(&wf.dir);
+            wf.save_path = expand(&wf.save_path);
+        }
+        self.blocklist.file_path = expand(&self.blocklist.file_path);
     }
+}
+
+fn default_sched_start() -> u8 {
+    9
+}
+fn default_sched_end() -> u8 {
+    23
+}
+fn default_ratio_action() -> String {
+    "pause".to_string()
+}
+fn default_blocklist_hours() -> u64 {
+    24
 }
 
 fn default_true() -> bool {

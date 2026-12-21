@@ -105,7 +105,7 @@ export function InspectorDrawer({ detail, loading, onClose, onRefresh, onToast, 
   }
 
   return (
-    <div className="border-t border-zinc-800 bg-zinc-900/95 backdrop-blur flex flex-col h-84 shrink-0">
+    <div className="border-t border-zinc-800 bg-zinc-900/95 backdrop-blur flex flex-col h-[44vh] min-h-[220px] max-h-[340px] shrink-0">
       <div className="flex items-center justify-between px-4 py-2 border-b border-zinc-800 bg-zinc-950/60">
         <div className="flex items-center gap-2 min-w-0">
           <div className="flex gap-1 overflow-x-auto">

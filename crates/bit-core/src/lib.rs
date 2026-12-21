@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod bencode;
+pub mod blocklist;
 pub mod config;
 pub mod error;
 pub mod ptguard;

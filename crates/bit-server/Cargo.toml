@@ -14,8 +14,10 @@ bit-mcp.workspace = true
 bit-router.workspace = true
 bytes.workspace = true
 futures.workspace = true
+hex.workspace = true
 http.workspace = true
 mime_guess.workspace = true
+rand.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,6 +28,7 @@ tower-http.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+bit-adapters.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 reqwest.workspace = true

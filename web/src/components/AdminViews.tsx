@@ -221,6 +221,7 @@ export function ProfilesView({
             <option value="transmission">Transmission (RPC, PT-Safe)</option>
             <option value="deluge">Deluge (Web JSON-RPC, PT-Safe)</option>
             <option value="rtorrent">rTorrent (XML-RPC, PT-Safe)</option>
+            <option value="biglybt">BiglyBT (XMWebUI RPC)</option>
             <option value="rqbit">rqbit (REST, Public)</option>
             <option value="aria2">aria2 (JSON-RPC, Public)</option>
           </select>
@@ -355,7 +356,8 @@ export function SettingsView({
   activeProfile: string
   onToast: ToastFn
 }) {
-  const [target, setTarget] = useState(activeProfile === 'all' ? profiles[0]?.name || 'native' : activeProfile)
+  const defaultProf = profiles.find((p) => p.default)?.name || profiles[0]?.name || 'native'
+  const [target, setTarget] = useState(activeProfile === 'all' ? defaultProf : activeProfile)
   const [tab, setTab] = useState<'speed' | 'downloads' | 'bt' | 'json'>('speed')
   const [prefs, setPrefs] = useState<Record<string, unknown>>({})
   const [rawJson, setRawJson] = useState('{}')
@@ -426,6 +428,41 @@ export function SettingsView({
             </option>
           ))}
         </select>
+      </div>
+
+      {/* One-Click Multi-Client Tuning Presets */}
+      <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-2.5">
+        <div className="flex items-center justify-between">
+          <span className="font-semibold text-zinc-200">Quick Performance &amp; Tuning Presets ({target})</span>
+          <span className="text-[11px] text-zinc-500">Applies curated connection, queue &amp; discovery settings</span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+          {(
+            [
+              ['balanced', 'Balanced Desktop', '300 peers · DHT/PEX on · unlimited'],
+              ['seedbox_racing', 'Seedbox Racing (PT)', '1200 peers · DHT/PEX/LSD off · high slots'],
+              ['nas_archival', 'NAS Archival', '150 peers · preallocate on · gentle caps'],
+              ['public_streaming', 'Public Streaming', '400 peers · DHT/PEX/LSD on · low latency'],
+            ] as const
+          ).map(([id, title, desc]) => (
+            <button
+              key={id}
+              onClick={async () => {
+                try {
+                  await api.applyPreset(target, id)
+                  onToast(`Applied "${title}" preset to ${target}`)
+                  load(target)
+                } catch (e) {
+                  onToast((e as Error).message, true)
+                }
+              }}
+              className="text-left p-2.5 rounded-lg bg-zinc-950 border border-zinc-800 hover:border-emerald-500/50 transition"
+            >
+              <div className="font-medium text-zinc-100">{title}</div>
+              <div className="text-[11px] text-zinc-500 mt-0.5">{desc}</div>
+            </button>
+          ))}
+        </div>
       </div>
 
       {tab === 'speed' ? (
@@ -614,7 +651,8 @@ export function LogsView({
   activeProfile: string
   onToast: ToastFn
 }) {
-  const [target, setTarget] = useState(activeProfile === 'all' ? profiles[0]?.name || 'native' : activeProfile)
+  const defaultProf = profiles.find((p) => p.default)?.name || profiles[0]?.name || 'native'
+  const [target, setTarget] = useState(activeProfile === 'all' ? defaultProf : activeProfile)
   const [levelFilter, setLevelFilter] = useState('all')
   const [textFilter, setTextFilter] = useState('')
   const [autoRefresh, setAutoRefresh] = useState(true)

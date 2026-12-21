@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowDown,
   ArrowUp,
+  BarChart3,
   ChevronsDown,
   ChevronsUp,
   ChevronDown,
@@ -13,7 +14,9 @@ import {
   FolderInput,
   FolderOpen,
   Gauge,
+  Globe,
   HardDrive,
+  List,
   Pause,
   Play,
   Plus,
@@ -24,16 +27,19 @@ import {
   Server,
   Settings,
   Shield,
+  Sliders,
   Tag,
   Terminal,
   Trash2,
   Upload,
   Wifi,
   Wrench,
+  X,
   Zap,
 } from 'lucide-react'
 import { ApiError, api, getAuthToken } from './api'
 import { LogsView, ProfilesView, SettingsView } from './components/AdminViews'
+import { AutomationView } from './components/AutomationView'
 import { InspectorDrawer } from './components/InspectorDrawer'
 import {
   AddTorrentModal,
@@ -48,7 +54,28 @@ import { RssView, SearchView, ToolsView } from './components/Views'
 import { formatBytes, formatEta, formatSpeed, stateBadgeColor } from './format'
 import type { Category, DeletePreview, ProfileHealth, RoutingRule, Torrent, TorrentDetail } from './types'
 
-type Page = 'transfers' | 'search' | 'rss' | 'tools' | 'profiles' | 'settings' | 'logs'
+type Page = 'transfers' | 'search' | 'rss' | 'automation' | 'tools' | 'profiles' | 'settings' | 'logs'
+
+type OptionalCol = 'seeds' | 'downloaded' | 'uploaded' | 'tracker' | 'save_path' | 'availability'
+
+const OPTIONAL_COLS: Array<{ id: OptionalCol; label: string }> = [
+  { id: 'seeds', label: 'Seeds / Peers' },
+  { id: 'downloaded', label: 'Downloaded' },
+  { id: 'uploaded', label: 'Uploaded' },
+  { id: 'tracker', label: 'Tracker' },
+  { id: 'save_path', label: 'Save Path' },
+  { id: 'availability', label: 'Availability' },
+]
+
+function extractTrackerHost(raw: string): string {
+  const s = (raw || '').trim()
+  if (!s) return 'trackerless'
+  try {
+    return new URL(s).hostname.toLowerCase() || 'trackerless'
+  } catch {
+    return s.replace(/^https?:\/\/|^udp:\/\//i, '').split(/[/:?]/)[0]?.toLowerCase() || 'trackerless'
+  }
+}
 
 interface ContextMenuState {
   x: number
@@ -64,11 +91,24 @@ export default function App() {
   const [stateFilter, setStateFilter] = useState<string>('all')
   const [catFilter, setCatFilter] = useState<string>('')
   const [tagFilter, setTagFilter] = useState<string>('')
+  const [trackerFilter, setTrackerFilter] = useState<string>('')
   const [searchQuery, setSearchQuery] = useState<string>('')
   const [sortBy, setSortBy] = useState<string>('name')
   const [sortRev, setSortRev] = useState<boolean>(false)
+  const [compactRows, setCompactRows] = useState<boolean>(false)
+  const [visibleCols, setVisibleCols] = useState<Record<OptionalCol, boolean>>({
+    seeds: true,
+    downloaded: false,
+    uploaded: false,
+    tracker: false,
+    save_path: false,
+    availability: false,
+  })
+  const [showColPicker, setShowColPicker] = useState<boolean>(false)
+  const [showSpeedPanel, setShowSpeedPanel] = useState<boolean>(false)
 
   const [torrents, setTorrents] = useState<Torrent[]>([])
+  const [sidebarTorrents, setSidebarTorrents] = useState<Torrent[]>([])
   const [categories, setCategories] = useState<Category[]>([])
   const [tags, setTags] = useState<string[]>([])
   const [selected, setSelected] = useState<Record<string, boolean>>({})
@@ -76,14 +116,14 @@ export default function App() {
   const [detail, setDetail] = useState<TorrentDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
 
-  const [dlHistory, setDlHistory] = useState<number[]>(Array(24).fill(0))
-  const [upHistory, setUpHistory] = useState<number[]>(Array(24).fill(0))
+  const [dlHistory, setDlHistory] = useState<number[]>(Array(60).fill(0))
+  const [upHistory, setUpHistory] = useState<number[]>(Array(60).fill(0))
   const [globalStats, setGlobalStats] = useState({ dl: 0, up: 0, active: 0, total: 0 })
   const [sseLive, setSseLive] = useState(false)
   const [needsAuth, setNeedsAuth] = useState(false)
 
   const [showAdd, setShowAdd] = useState(false)
-  const [droppedFile, setDroppedFile] = useState<{ name: string; base64: string } | null>(null)
+  const [droppedFiles, setDroppedFiles] = useState<Array<{ name: string; base64: string }>>([])
   const [dragOver, setDragOver] = useState(false)
   const [deletePreview, setDeletePreview] = useState<DeletePreview | null>(null)
   const [streamModal, setStreamModal] = useState<{ title: string; url: string } | null>(null)
@@ -138,17 +178,25 @@ export default function App() {
         state: stateFilter !== 'all' ? stateFilter : undefined,
         category: catFilter || undefined,
         tag: tagFilter || undefined,
+        tracker: trackerFilter || undefined,
         query: searchQuery || undefined,
         sort: sortBy,
         reverse: sortRev,
       })
       setTorrents(res.torrents || [])
+      if (!trackerFilter && stateFilter === 'all' && !catFilter && !tagFilter && !searchQuery) {
+        setSidebarTorrents(res.torrents || [])
+      }
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) setNeedsAuth(true)
     }
-  }, [activeProfile, stateFilter, catFilter, tagFilter, searchQuery, sortBy, sortRev])
+  }, [activeProfile, stateFilter, catFilter, tagFilter, trackerFilter, searchQuery, sortBy, sortRev])
 
-  const targetTaxProfile = activeProfile === 'all' ? profiles[0]?.name || 'native' : activeProfile
+  const defaultProfileName = useMemo(
+    () => profiles.find((p) => p.default)?.name || profiles[0]?.name || 'native',
+    [profiles],
+  )
+  const targetTaxProfile = activeProfile === 'all' ? defaultProfileName : activeProfile
 
   const refreshTaxonomy = useCallback(async () => {
     if (!targetTaxProfile) return
@@ -182,6 +230,9 @@ export default function App() {
             setSseLive(true)
             applyStatusPayload(parsed.status)
           }
+          if (Array.isArray(parsed?.torrents)) {
+            setSidebarTorrents(parsed.torrents)
+          }
         } catch {
           // ignore malformed event
         }
@@ -211,12 +262,27 @@ export default function App() {
     refreshDetail()
   }, [refreshDetail])
 
-  // Close context menu on any window click
+  // Close popovers / context menu on any window click
   useEffect(() => {
-    const close = () => setCtxMenu(null)
+    const close = () => {
+      setCtxMenu(null)
+      setShowColPicker(false)
+      setShowSpeedPanel(false)
+    }
     window.addEventListener('click', close)
     return () => window.removeEventListener('click', close)
   }, [])
+
+  const trackerCounts = useMemo(() => {
+    const src = sidebarTorrents.length > 0 ? sidebarTorrents : torrents
+    const map: Record<string, number> = {}
+    for (const t of src) {
+      if (activeProfile !== 'all' && t.profile !== activeProfile) continue
+      const host = extractTrackerHost(t.tracker)
+      map[host] = (map[host] || 0) + 1
+    }
+    return Object.entries(map).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+  }, [sidebarTorrents, torrents, activeProfile])
 
   const selectedTorrents = useMemo(
     () => torrents.filter((t) => selected[`${t.profile}:${t.hash}`]),
@@ -303,14 +369,14 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [page, selectedTorrents, batchOp, openDelete, showAdd, quickPrompt, deletePreview, streamModal])
 
-  // Global .torrent drag-and-drop handler
+  // Global multi-file .torrent drag-and-drop handler
   const onDropFile = async (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault()
     setDragOver(false)
-    const file = Array.from(e.dataTransfer.files).find((f) => f.name.toLowerCase().endsWith('.torrent'))
-    if (!file) return
-    const b64 = await fileToBase64(file)
-    setDroppedFile({ name: file.name, base64: b64 })
+    const files = Array.from(e.dataTransfer.files).filter((f) => f.name.toLowerCase().endsWith('.torrent'))
+    if (files.length === 0) return
+    const loaded = await Promise.all(files.map(async (f) => ({ name: f.name, base64: await fileToBase64(f) })))
+    setDroppedFiles(loaded)
     setShowAdd(true)
   }
 
@@ -328,9 +394,10 @@ export default function App() {
 
   const navItems = [
     ['transfers', 'Transfers', HardDrive],
-    ['search', 'Search Hub', Search],
-    ['rss', 'RSS & Rules', Rss],
-    ['tools', 'PT / BD Tools', Wrench],
+    ['search', 'Search', Search],
+    ['rss', 'RSS', Rss],
+    ['automation', 'Automation', Sliders],
+    ['tools', 'PT / BD', Wrench],
     ['profiles', 'Profiles', Server],
     ['settings', 'Settings', Settings],
     ['logs', 'Logs', Terminal],
@@ -359,45 +426,113 @@ export default function App() {
       )}
 
       {/* Top Bar */}
-      <header className="h-12 px-4 border-b border-zinc-800 bg-zinc-900/90 flex items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="flex items-center gap-2 font-bold tracking-tight text-zinc-100 shrink-0">
+      <header className="h-12 px-3 border-b border-zinc-800 bg-zinc-900/90 flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
+          <div className="flex items-center gap-1.5 font-bold tracking-tight text-zinc-100 shrink-0">
             <span className="w-6 h-6 rounded-md bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400 font-mono text-xs">
               bt
             </span>
             <span>bit</span>
-            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">Rust 1:1</span>
+            <span className="hidden xl:inline text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">
+              Rust 1:1
+            </span>
           </div>
 
-          <div className="hidden md:flex items-center gap-1 ml-2 text-xs">
+          <div className="hidden md:flex items-center gap-0.5 ml-1 text-xs overflow-x-auto no-scrollbar min-w-0">
             {navItems.map(([id, label, Icon]) => (
               <button
                 key={id}
                 onClick={() => setPage(id)}
-                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition ${
+                className={`flex items-center gap-1 px-1.5 xl:px-2.5 py-1 rounded-md font-medium whitespace-nowrap shrink-0 transition ${
                   page === id
                     ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
                     : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/70'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" />
-                {label}
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span>{label === 'Automation' ? 'Auto' : label}</span>
               </button>
             ))}
           </div>
         </div>
 
         {/* Live Telemetry */}
-        <div className="flex items-center gap-3 text-xs shrink-0">
-          <Sparkline dl={dlHistory} up={upHistory} />
-          <div className="flex items-center gap-3 font-mono">
-            <span className="flex items-center gap-1 text-sky-400">
-              <ArrowDown className="w-3.5 h-3.5" /> {formatSpeed(globalStats.dl)}
-            </span>
-            <span className="flex items-center gap-1 text-emerald-400">
-              <ArrowUp className="w-3.5 h-3.5" /> {formatSpeed(globalStats.up)}
-            </span>
-          </div>
+        <div className="relative flex items-center gap-2 text-xs shrink-0">
+          <button
+            onClick={(e) => {
+              e.stopPropagation()
+              setShowSpeedPanel((v) => !v)
+            }}
+            title="Click for Live Bandwidth Chart & Quick Speed Presets"
+            className="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-zinc-800/80 transition whitespace-nowrap"
+          >
+            <Sparkline dl={dlHistory.slice(-24)} up={upHistory.slice(-24)} />
+            <div className="flex items-center gap-2.5 font-mono">
+              <span className="flex items-center gap-0.5 text-sky-400">
+                <ArrowDown className="w-3 h-3" /> {formatSpeed(globalStats.dl)}
+              </span>
+              <span className="flex items-center gap-0.5 text-emerald-400">
+                <ArrowUp className="w-3 h-3" /> {formatSpeed(globalStats.up)}
+              </span>
+            </div>
+          </button>
+
+          {showSpeedPanel && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="fixed right-4 top-14 z-50 w-96 bg-zinc-900 border border-zinc-700 rounded-xl shadow-2xl p-4 space-y-3 text-xs"
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-zinc-100 flex items-center gap-1.5">
+                  <BarChart3 className="w-4 h-4 text-sky-400" /> Live Bandwidth ({targetTaxProfile})
+                </span>
+                <button onClick={() => setShowSpeedPanel(false)} className="text-zinc-400 hover:text-zinc-100">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <SpeedChart dl={dlHistory} up={upHistory} />
+              <div className="grid grid-cols-2 gap-2 font-mono text-[11px] bg-zinc-950 p-2 rounded border border-zinc-800">
+                <div>
+                  <span className="text-zinc-500">DL Peak:</span>{' '}
+                  <span className="text-sky-400">{formatSpeed(Math.max(...dlHistory, 0))}</span>
+                </div>
+                <div>
+                  <span className="text-zinc-500">UP Peak:</span>{' '}
+                  <span className="text-emerald-400">{formatSpeed(Math.max(...upHistory, 0))}</span>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <div className="text-[11px] text-zinc-400">Quick Global Speed Limit Presets (DL / UP)</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      ['Unlimited', 0, 0],
+                      ['512 KiB/s', 524288, 262144],
+                      ['2 MiB/s', 2097152, 1048576],
+                      ['10 MiB/s', 10485760, 5242880],
+                      ['50 MiB/s', 52428800, 26214400],
+                    ] as const
+                  ).map(([label, dl, up]) => (
+                    <button
+                      key={label}
+                      onClick={async () => {
+                        try {
+                          await api.setGlobalLimits(targetTaxProfile, dl, up)
+                          showToast(`Set global speed preset (${label}) on ${targetTaxProfile}`)
+                          refreshStatus()
+                        } catch (err) {
+                          showToast((err as Error).message, true)
+                        }
+                      }}
+                      className="px-2 py-1 rounded bg-zinc-950 border border-zinc-800 hover:border-emerald-500/50 text-zinc-300"
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
           <button
             onClick={async () => {
               try {
@@ -419,9 +554,10 @@ export default function App() {
           </button>
           <span
             title="BEP 27 Private Torrent Guard Active"
-            className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px]"
+            className="hidden sm:inline-flex items-center gap-1 px-1.5 xl:px-2 py-1 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px] shrink-0"
           >
-            <Shield className="w-3 h-3" /> PT Guard
+            <Shield className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">PT Guard</span>
           </span>
         </div>
       </header>
@@ -630,6 +766,40 @@ export default function App() {
                 ))}
               </div>
             </div>
+
+            {/* Trackers Sidebar Grouping (qBittorrent & ruTorrent parity) */}
+            <div>
+              <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-zinc-500 font-semibold px-2 mb-1.5">
+                <Globe className="w-3 h-3" /> Trackers
+              </div>
+              <button
+                onClick={() => setTrackerFilter('')}
+                className={`w-full flex items-center justify-between px-2 py-1 rounded-md ${
+                  !trackerFilter ? 'text-zinc-200 bg-zinc-800/70' : 'text-zinc-400 hover:bg-zinc-800/50'
+                }`}
+              >
+                <span>All Trackers</span>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  {trackerCounts.reduce((a, [, c]) => a + c, 0)}
+                </span>
+              </button>
+              {trackerCounts.map(([host, count]) => (
+                <button
+                  key={host}
+                  onClick={() => setTrackerFilter(trackerFilter === host ? '' : host)}
+                  className={`w-full flex items-center justify-between gap-2 px-2 py-1 rounded-md mt-0.5 ${
+                    trackerFilter === host
+                      ? 'bg-emerald-500/15 text-emerald-300 font-medium'
+                      : 'text-zinc-400 hover:bg-zinc-800/50'
+                  }`}
+                >
+                  <span className="truncate font-mono text-[11px]">
+                    {host === 'trackerless' ? 'Trackerless (DHT)' : host}
+                  </span>
+                  <span className="font-mono text-[10px] text-zinc-500 shrink-0">{count}</span>
+                </button>
+              ))}
+            </div>
           </aside>
         )}
 
@@ -641,7 +811,7 @@ export default function App() {
               <div className="flex flex-wrap items-center gap-1">
                 <button
                   onClick={() => {
-                    setDroppedFile(null)
+                    setDroppedFiles([])
                     setShowAdd(true)
                   }}
                   title="Add Torrent (Shortcut: a)"
@@ -698,14 +868,63 @@ export default function App() {
                 )}
                 <ToolBtn icon={Trash2} label="Remove" danger onClick={() => openDelete()} />
               </div>
-              <div className="flex items-center gap-2">
+              <div className="relative flex items-center gap-1.5">
                 <input
                   ref={filterInputRef}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Filter torrents... (press /)"
-                  className="w-52 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1 text-xs focus:outline-none focus:border-emerald-500"
+                  className="w-48 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1 text-xs focus:outline-none focus:border-emerald-500"
                 />
+                <button
+                  onClick={() => setCompactRows((v) => !v)}
+                  title={compactRows ? 'Switch to Detailed Row Density' : 'Switch to Compact Row Density'}
+                  className={`p-1.5 rounded-lg border transition ${
+                    compactRows
+                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                      : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-100'
+                  }`}
+                >
+                  <List className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setShowColPicker((v) => !v)
+                  }}
+                  title="Toggle Visible Table Columns"
+                  className={`p-1.5 rounded-lg border transition ${
+                    showColPicker
+                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                      : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-100'
+                  }`}
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                </button>
+                {showColPicker && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute right-8 top-9 z-40 w-44 bg-zinc-900 border border-zinc-700 rounded-lg shadow-xl p-2 space-y-1 text-xs"
+                  >
+                    <div className="text-[10px] uppercase tracking-wider text-zinc-500 px-1 mb-1">Columns</div>
+                    {OPTIONAL_COLS.map((c) => (
+                      <label
+                        key={c.id}
+                        className="flex items-center gap-2 px-1.5 py-1 rounded hover:bg-zinc-800 cursor-pointer text-zinc-300"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={visibleCols[c.id]}
+                          onChange={(e) =>
+                            setVisibleCols((prev) => ({ ...prev, [c.id]: e.target.checked }))
+                          }
+                          className="accent-emerald-500"
+                        />
+                        {c.label}
+                      </label>
+                    ))}
+                  </div>
+                )}
                 <button
                   onClick={() => {
                     refreshStatus()
@@ -747,6 +966,12 @@ export default function App() {
                     <SortTh label="UP" col="up_speed" active={sortBy} rev={sortRev} onClick={toggleSort} />
                     <SortTh label="Ratio" col="ratio" active={sortBy} rev={sortRev} onClick={toggleSort} />
                     <th className="py-2 px-2">ETA</th>
+                    {visibleCols.seeds && <th className="py-2 px-2">Seeds / Peers</th>}
+                    {visibleCols.downloaded && <th className="py-2 px-2">Downloaded</th>}
+                    {visibleCols.uploaded && <th className="py-2 px-2">Uploaded</th>}
+                    {visibleCols.tracker && <th className="py-2 px-2">Tracker</th>}
+                    {visibleCols.save_path && <th className="py-2 px-2">Save Path</th>}
+                    {visibleCols.availability && <th className="py-2 px-2">Avail</th>}
                     <th className="py-2 px-2">Category / Tags</th>
                   </tr>
                 </thead>
@@ -754,6 +979,7 @@ export default function App() {
                   {torrents.map((t) => {
                     const key = `${t.profile}:${t.hash}`
                     const isInspected = inspected?.profile === t.profile && inspected?.hash === t.hash
+                    const py = compactRows ? 'py-1' : 'py-2'
                     return (
                       <tr
                         key={key}
@@ -766,7 +992,7 @@ export default function App() {
                           isInspected ? 'bg-emerald-500/10' : 'hover:bg-zinc-900/70'
                         }`}
                       >
-                        <td className="py-2 pl-3 pr-2" onClick={(e) => e.stopPropagation()}>
+                        <td className={`${py} pl-3 pr-2`} onClick={(e) => e.stopPropagation()}>
                           <input
                             type="checkbox"
                             checked={!!selected[key]}
@@ -774,7 +1000,7 @@ export default function App() {
                             className="accent-emerald-500"
                           />
                         </td>
-                        <td className="py-2 px-2 max-w-sm">
+                        <td className={`${py} px-2 min-w-[200px] max-w-sm`}>
                           <div className="flex items-center gap-1.5">
                             {t.private && (
                               <span className="px-1 py-0.2 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[9px] font-semibold">
@@ -787,35 +1013,65 @@ export default function App() {
                             </span>
                           </div>
                         </td>
-                        <td className="py-2 px-2 font-mono text-zinc-400">{t.profile}</td>
-                        <td className="py-2 px-2 font-mono whitespace-nowrap">{formatBytes(t.size)}</td>
-                        <td className="py-2 px-2 w-36">
+                        <td className={`${py} px-2 font-mono text-zinc-400 whitespace-nowrap`}>{t.profile}</td>
+                        <td className={`${py} px-2 font-mono whitespace-nowrap`}>{formatBytes(t.size)}</td>
+                        <td className={`${py} px-2 min-w-[128px]`}>
                           <div className="flex items-center gap-2">
-                            <div className="flex-1 h-1.5 bg-zinc-800 rounded overflow-hidden">
+                            <div className="flex-1 min-w-[58px] h-2 bg-zinc-800 rounded-full overflow-hidden">
                               <div
-                                className={`h-full ${t.progress >= 1 ? 'bg-emerald-500' : 'bg-sky-500'}`}
+                                className={`h-full transition-all ${t.progress >= 1 ? 'bg-emerald-500' : 'bg-sky-500'}`}
                                 style={{ width: `${Math.round(t.progress * 100)}%` }}
                               />
                             </div>
-                            <span className="font-mono text-[11px] w-11 text-right">
+                            <span className="font-mono text-[11px] w-11 text-right shrink-0">
                               {(t.progress * 100).toFixed(1)}%
                             </span>
                           </div>
                         </td>
-                        <td className="py-2 px-2">
+                        <td className={`${py} px-2`}>
                           <span className={`px-1.5 py-0.5 rounded border text-[10px] ${stateBadgeColor(t.state)}`}>
                             {t.state}
                           </span>
                         </td>
-                        <td className="py-2 px-2 font-mono text-sky-400 whitespace-nowrap">
+                        <td className={`${py} px-2 font-mono text-sky-400 whitespace-nowrap`}>
                           {formatSpeed(t.download_speed)}
                         </td>
-                        <td className="py-2 px-2 font-mono text-emerald-400 whitespace-nowrap">
+                        <td className={`${py} px-2 font-mono text-emerald-400 whitespace-nowrap`}>
                           {formatSpeed(t.upload_speed)}
                         </td>
-                        <td className="py-2 px-2 font-mono">{t.ratio.toFixed(2)}</td>
-                        <td className="py-2 px-2 font-mono text-zinc-400 whitespace-nowrap">{formatEta(t.eta)}</td>
-                        <td className="py-2 px-2">
+                        <td className={`${py} px-2 font-mono`}>{t.ratio.toFixed(2)}</td>
+                        <td className={`${py} px-2 font-mono text-zinc-400 whitespace-nowrap`}>{formatEta(t.eta)}</td>
+                        {visibleCols.seeds && (
+                          <td className={`${py} px-2 font-mono text-zinc-400 whitespace-nowrap`}>
+                            {t.num_seeds}/{t.num_leeches}
+                          </td>
+                        )}
+                        {visibleCols.downloaded && (
+                          <td className={`${py} px-2 font-mono text-zinc-400 whitespace-nowrap`}>
+                            {formatBytes(t.downloaded)}
+                          </td>
+                        )}
+                        {visibleCols.uploaded && (
+                          <td className={`${py} px-2 font-mono text-zinc-400 whitespace-nowrap`}>
+                            {formatBytes(t.uploaded)}
+                          </td>
+                        )}
+                        {visibleCols.tracker && (
+                          <td className={`${py} px-2 font-mono text-zinc-400 max-w-36 truncate`}>
+                            {extractTrackerHost(t.tracker)}
+                          </td>
+                        )}
+                        {visibleCols.save_path && (
+                          <td className={`${py} px-2 font-mono text-zinc-500 max-w-44 truncate`} title={t.save_path}>
+                            {t.save_path}
+                          </td>
+                        )}
+                        {visibleCols.availability && (
+                          <td className={`${py} px-2 font-mono text-zinc-400`}>
+                            {(t.availability || 0).toFixed(2)}
+                          </td>
+                        )}
+                        <td className={`${py} px-2`}>
                           <div className="flex flex-wrap gap-1">
                             {t.category && (
                               <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 text-[10px]">
@@ -834,7 +1090,7 @@ export default function App() {
                   })}
                   {torrents.length === 0 && (
                     <tr>
-                      <td colSpan={11} className="py-16 text-center text-zinc-500">
+                      <td colSpan={17} className="py-16 text-center text-zinc-500">
                         <Activity className="w-6 h-6 mx-auto mb-2 opacity-40" />
                         No torrents match the current filter. Drop a <code>.torrent</code> file anywhere, press{' '}
                         <kbd className="px-1 py-0.5 rounded bg-zinc-800 text-zinc-300">a</kbd>, or open <strong>Search Hub</strong>.
@@ -868,6 +1124,8 @@ export default function App() {
           />
         ) : page === 'rss' ? (
           <RssView profiles={profiles} onToast={showToast} />
+        ) : page === 'automation' ? (
+          <AutomationView profiles={profiles} onToast={showToast} />
         ) : page === 'tools' ? (
           <ToolsView onToast={showToast} />
         ) : page === 'profiles' ? (
@@ -1022,10 +1280,10 @@ export default function App() {
       {showAdd && (
         <AddTorrentModal
           profiles={profiles}
-          initialFile={droppedFile}
+          initialFiles={droppedFiles}
           onClose={() => {
             setShowAdd(false)
-            setDroppedFile(null)
+            setDroppedFiles([])
           }}
           onAdded={() => {
             refreshTorrents()
@@ -1168,5 +1426,35 @@ function Sparkline({ dl, up }: { dl: number[]; up: number[] }) {
       <polyline fill="none" stroke="#38bdf8" strokeWidth="1.5" points={pts(dl)} />
       <polyline fill="none" stroke="#34d399" strokeWidth="1.5" points={pts(up)} />
     </svg>
+  )
+}
+
+function SpeedChart({ dl, up }: { dl: number[]; up: number[] }) {
+  const w = 344
+  const h = 104
+  const max = Math.max(1024, ...dl, ...up)
+  const line = (arr: number[]) =>
+    arr
+      .map((v, i) => `${(i / Math.max(1, arr.length - 1)) * w},${h - 6 - (v / max) * (h - 14)}`)
+      .join(' ')
+  const area = (arr: number[]) => `0,${h - 6} ${line(arr)} ${w},${h - 6}`
+  return (
+    <div className="bg-zinc-950 border border-zinc-800 rounded-lg p-2">
+      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-24">
+        <line x1="0" y1={h / 2} x2={w} y2={h / 2} stroke="#27272a" strokeDasharray="3 3" />
+        <polygon fill="rgba(56,189,248,0.12)" points={area(dl)} />
+        <polygon fill="rgba(52,211,153,0.12)" points={area(up)} />
+        <polyline fill="none" stroke="#38bdf8" strokeWidth="2" points={line(dl)} />
+        <polyline fill="none" stroke="#34d399" strokeWidth="2" points={line(up)} />
+      </svg>
+      <div className="flex justify-between text-[10px] font-mono text-zinc-500 mt-1">
+        <span>-2m</span>
+        <span className="flex gap-3">
+          <span className="text-sky-400">● Download</span>
+          <span className="text-emerald-400">● Upload</span>
+        </span>
+        <span>now</span>
+      </div>
+    </div>
   )
 }

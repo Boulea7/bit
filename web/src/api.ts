@@ -1,14 +1,20 @@
 import type {
   AuditReport,
+  BandwidthSchedule,
   BitConfig,
+  BlocklistConfig,
+  BlocklistStatus,
   Category,
   CrossSeedCandidate,
   DeletePreview,
+  EventHook,
   IndexerConfig,
   LogEntry,
   PeerLogEntry,
   ProfileConfig,
   ProfileHealth,
+  RatioGroup,
+  RatioGroupReport,
   RoutingRule,
   RssFeed,
   RssRule,
@@ -17,6 +23,8 @@ import type {
   Torrent,
   TorrentDetail,
   TorrentMeta,
+  WatchFolderConfig,
+  WatchScanReport,
   WhitelistEntry,
 } from './types'
 
@@ -96,7 +104,17 @@ export const api = {
     req<TorrentDetail>(`/api/v1/torrents/${encodeURIComponent(profile)}/${encodeURIComponent(hash)}`),
 
   addTorrent: (payload: Record<string, unknown>) =>
-    req<{ profile: string; hash: string; name: string; routed_by: string; warnings?: string[] }>('/api/v1/torrents', {
+    req<{
+      batch?: boolean
+      added?: number
+      results?: Array<{ profile: string; hash: string; name: string; routed_by: string }>
+      errors?: Array<{ source: string; error: string }>
+      profile?: string
+      hash?: string
+      name?: string
+      routed_by?: string
+      warnings?: string[]
+    }>('/api/v1/torrents', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -204,6 +222,52 @@ export const api = {
     req<{ ok: boolean }>('/api/v1/indexers', { method: 'POST', body: JSON.stringify(indexer) }),
   deleteIndexer: (name: string) =>
     req<{ ok: boolean }>(`/api/v1/indexers/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+
+  // Multi-Client Automation (Watch Folders, Schedule, Ratio Groups, Hooks, IP Blocklist, Presets)
+  upsertWatchFolder: (wf: WatchFolderConfig) =>
+    req<{ ok: boolean }>('/api/v1/watch-folders', { method: 'POST', body: JSON.stringify(wf) }),
+  deleteWatchFolder: (name: string) =>
+    req<{ ok: boolean }>(`/api/v1/watch-folders/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  scanWatchFolders: () => req<WatchScanReport>('/api/v1/watch-folders/scan', { method: 'POST' }),
+
+  setSchedule: (sched: BandwidthSchedule) =>
+    req<{ ok: boolean }>('/api/v1/schedule', { method: 'POST', body: JSON.stringify(sched) }),
+  syncSchedule: () =>
+    req<{ enabled: boolean; active_window: boolean; changed: boolean; alt_speed_enabled: boolean }>(
+      '/api/v1/schedule/sync',
+      { method: 'POST' },
+    ),
+
+  upsertRatioGroup: (rg: RatioGroup) =>
+    req<{ ok: boolean }>('/api/v1/ratio-groups', { method: 'POST', body: JSON.stringify(rg) }),
+  deleteRatioGroup: (name: string) =>
+    req<{ ok: boolean }>(`/api/v1/ratio-groups/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  runRatioGroups: (dry_run: boolean) =>
+    req<RatioGroupReport>('/api/v1/ratio-groups/run', {
+      method: 'POST',
+      body: JSON.stringify({ dry_run }),
+    }),
+
+  upsertHook: (hook: EventHook) =>
+    req<{ ok: boolean }>('/api/v1/hooks', { method: 'POST', body: JSON.stringify(hook) }),
+  deleteHook: (name: string) =>
+    req<{ ok: boolean }>(`/api/v1/hooks/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+
+  getBlocklist: () => req<BlocklistStatus>('/api/v1/blocklist'),
+  setBlocklist: (bl: BlocklistConfig) =>
+    req<BlocklistStatus>('/api/v1/blocklist', { method: 'POST', body: JSON.stringify(bl) }),
+  reloadBlocklist: () => req<BlocklistStatus>('/api/v1/blocklist/reload', { method: 'POST' }),
+  checkBlocklist: (ip: string) =>
+    req<{ ip: string; blocked: boolean }>('/api/v1/blocklist/check', {
+      method: 'POST',
+      body: JSON.stringify({ ip }),
+    }),
+
+  applyPreset: (profile: string, preset: string) =>
+    req<{ ok: boolean; preset: string; applied: Record<string, unknown> }>(
+      `/api/v1/presets/${encodeURIComponent(profile)}`,
+      { method: 'POST', body: JSON.stringify({ preset }) },
+    ),
 
   // PT / BD Meta & Cross-Seed
   metaInspect: (payload: { target?: string; torrent_base64?: string }) =>

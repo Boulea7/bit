@@ -67,7 +67,7 @@ pub fn whitelist_database() -> Vec<ClientComplianceEntry> {
         },
         ClientComplianceEntry {
             client: "BiglyBT".into(),
-            backend_kind: String::new(),
+            backend_kind: "biglybt".into(),
             tier: "conditional".into(),
             peer_id_prefix: "-BI3600-".into(),
             user_agent_sample: "BiglyBT 3.6.0.0".into(),

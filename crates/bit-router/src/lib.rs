@@ -1,5 +1,8 @@
+pub mod automation;
+
 use bit_adapters::{
     aria2::{Aria2Client, Aria2Options},
+    biglybt::{BiglybtClient, BiglybtOptions},
     bit_remote::BitRemoteClient,
     deluge::{DelugeClient, DelugeOptions},
     qbittorrent::{QbOptions, QbittorrentClient},
@@ -18,9 +21,11 @@ use bit_core::{
 use bit_discover::search::SearchCache;
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,15 +61,34 @@ pub struct RouterManager {
     config_path: RwLock<Option<std::path::PathBuf>>,
     backends: RwLock<HashMap<String, Arc<dyn Backend>>>,
     search_cache: SearchCache,
+    pub(crate) blocklist: RwLock<automation::BlocklistRuntime>,
+    pub(crate) known_completed: RwLock<HashSet<String>>,
+    pub(crate) known_errored: RwLock<HashSet<String>>,
+    pub(crate) hooks_initialized: AtomicBool,
+    pub(crate) failed_watch_files: RwLock<HashMap<PathBuf, SystemTime>>,
 }
 
 impl RouterManager {
     pub fn new(cfg: Config) -> Self {
+        let mut bl_rt = automation::BlocklistRuntime::default();
+        if cfg.blocklist.enabled
+            && !cfg.blocklist.file_path.trim().is_empty()
+            && let Ok(text) = std::fs::read_to_string(&cfg.blocklist.file_path)
+        {
+            bl_rt.list = bit_core::blocklist::IpBlocklist::parse(&text);
+            bl_rt.updated_at = chrono::Utc::now().timestamp();
+            bl_rt.source = cfg.blocklist.file_path.clone();
+        }
         Self {
             cfg: RwLock::new(cfg),
             config_path: RwLock::new(None),
             backends: RwLock::new(HashMap::new()),
             search_cache: SearchCache::default(),
+            blocklist: RwLock::new(bl_rt),
+            known_completed: RwLock::new(HashSet::new()),
+            known_errored: RwLock::new(HashSet::new()),
+            hooks_initialized: AtomicBool::new(false),
+            failed_watch_files: RwLock::new(HashMap::new()),
         }
     }
 
@@ -235,6 +259,14 @@ impl RouterManager {
             res.private = m.private || m.contains_passkey;
         }
         res.warnings.extend(decision.warnings);
+        if cfg
+            .hooks
+            .iter()
+            .any(|h| h.enabled && h.event.eq_ignore_ascii_case("on_added"))
+            && let Ok(payload) = serde_json::to_value(&res)
+        {
+            let _ = self.fire_hooks("on_added", payload).await;
+        }
         Ok(res)
     }
 
@@ -248,7 +280,12 @@ impl RouterManager {
             .unwrap_or(false);
         if !want_all {
             let b = self.backend(profile)?;
-            let items = b.list_torrents(filter).await?;
+            let mut items = b.list_torrents(filter).await?;
+            if let Some(tr) = filter.tracker.as_deref()
+                && !tr.trim().is_empty()
+            {
+                items.retain(|t| automation::matches_tracker_filter(t, tr));
+            }
             return Ok((items, HashMap::new()));
         }
 
@@ -273,6 +310,11 @@ impl RouterManager {
                     errs.insert(name, redact_string(&e.message));
                 }
             }
+        }
+        if let Some(tr) = filter.tracker.as_deref()
+            && !tr.trim().is_empty()
+        {
+            merged.retain(|t| automation::matches_tracker_filter(t, tr));
         }
         if let Some(sort_key) = filter.sort.as_deref()
             && !sort_key.is_empty()
@@ -605,6 +647,14 @@ fn build_backend(
             timeout_sec: prof.timeout_sec,
             insecure_tls: prof.insecure_tls,
         })?)),
+        BackendKind::Biglybt => Ok(Arc::new(BiglybtClient::new(BiglybtOptions {
+            profile: name.to_string(),
+            base_url: prof.url.clone(),
+            username: prof.username.clone(),
+            password: prof.password.clone(),
+            timeout_sec: prof.timeout_sec,
+            insecure_tls: prof.insecure_tls,
+        })?)),
         BackendKind::Rqbit => Ok(Arc::new(RqbitClient::new(RqbitOptions {
             profile: name.to_string(),
             base_url: prof.url.clone(),
@@ -900,5 +950,200 @@ mod tests {
                 .unwrap()
                 .ready
         );
+    }
+
+    #[tokio::test]
+    async fn automation_watch_folder_schedule_ratio_groups_hooks_blocklist_and_tracker_filter() {
+        use axum::routing::post;
+        use bit_core::config::{
+            BandwidthSchedule, BlocklistConfig, EventHook, RatioGroup, WatchFolderConfig,
+        };
+        use std::sync::Mutex;
+        use tokio::net::TcpListener;
+
+        let tmp = tempdir().unwrap();
+        let watch_dir = tmp.path().join("watch");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+
+        // Create a real public .torrent inside watch_dir.
+        let sample = tmp.path().join("linux.iso");
+        std::fs::write(&sample, vec![0x42; 32_768]).unwrap();
+        let (pub_bytes, _) = torrentmeta::create_torrent(&torrentmeta::CreateOptions {
+            input_path: sample.display().to_string(),
+            trackers: vec!["https://tracker.ubuntu.com/announce".into()],
+            private: false,
+            piece_length: 16_384,
+            ..Default::default()
+        })
+        .unwrap();
+        std::fs::write(watch_dir.join("linux.torrent"), &pub_bytes).unwrap();
+
+        // Write a PeerGuardian + CIDR blocklist file.
+        let bl_path = tmp.path().join("blocklist.p2p");
+        std::fs::write(
+            &bl_path,
+            "Bad Range:198.51.100.1-198.51.100.50\n203.0.113.0/24\n",
+        )
+        .unwrap();
+
+        // Start a mock webhook HTTP endpoint to verify on_added hook firing.
+        let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let rec_clone = received.clone();
+        let app = axum::Router::new().route(
+            "/hook",
+            post(move |axum::Json(v): axum::Json<serde_json::Value>| {
+                let rec = rec_clone.clone();
+                async move {
+                    rec.lock().unwrap().push(v);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut cfg = Config::default();
+        cfg.watch_folders.push(WatchFolderConfig {
+            name: "inbox".into(),
+            dir: watch_dir.display().to_string(),
+            target_profile: "native".into(),
+            save_path: String::new(),
+            category: "linux".into(),
+            tags: vec!["auto".into()],
+            paused: false,
+            delete_after_add: false,
+            enabled: true,
+        });
+        cfg.ratio_groups.push(RatioGroup {
+            name: "seed-cap".into(),
+            enabled: true,
+            min_ratio: 1.0,
+            max_ratio: 2.0,
+            min_seeding_minutes: 0,
+            max_seeding_minutes: 0,
+            categories: vec!["movies".into()],
+            tags: vec![],
+            tracker_domains: vec![],
+            action: "remove".into(),
+        });
+        cfg.hooks.push(EventHook {
+            name: "notify-add".into(),
+            enabled: true,
+            event: "on_added".into(),
+            webhook_url: format!("http://{hook_addr}/hook"),
+            command: String::new(),
+        });
+        cfg.blocklist = BlocklistConfig {
+            enabled: true,
+            url: String::new(),
+            file_path: bl_path.display().to_string(),
+            auto_update_hours: 24,
+        };
+
+        let mut t1 = make_torrent("aaaa1111aaaa1111", "Public.Movie", 1.0, false, vec![]);
+        t1.profile = "native".into();
+        t1.ratio = 2.5;
+        t1.tracker = "https://tracker.ubuntu.com:6969/announce".into();
+        let mut t2 = make_torrent("bbbb2222bbbb2222", "HR.Protected", 1.0, true, vec!["hr"]);
+        t2.profile = "native".into();
+        t2.ratio = 3.2;
+        t2.tracker = String::new();
+
+        let mgr = RouterManager::new(cfg);
+        mgr.register_backend(
+            "native",
+            Arc::new(StubBackend {
+                name: "native".into(),
+                kind: BackendKind::Native,
+                torrents: vec![t1, t2],
+            }),
+        );
+
+        // 1. Tracker-domain filtering (both domain and trackerless)
+        let (ubu, _) = mgr
+            .list_torrents(
+                Some("all"),
+                &ListFilter {
+                    tracker: Some("tracker.ubuntu.com".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ubu.len(), 1);
+        assert_eq!(ubu[0].name, "Public.Movie");
+
+        let (dht_only, _) = mgr
+            .list_torrents(
+                Some("native"),
+                &ListFilter {
+                    tracker: Some("trackerless".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(dht_only.len(), 1);
+        assert_eq!(dht_only[0].name, "HR.Protected");
+
+        // 2. Watch folder scan ingests & archives .torrent + fires on_added webhook
+        let scan = mgr.scan_watch_folders(true).await;
+        assert_eq!(scan.added.len(), 1);
+        assert_eq!(scan.added[0].action, "archived");
+        assert!(watch_dir.join(".added/linux.torrent").exists());
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert_eq!(received.lock().unwrap()[0]["event"], "on_added");
+
+        // 3. Ratio groups dry-run flags Public.Movie and protects HR.Protected
+        let rg = mgr.evaluate_ratio_groups(true).await.unwrap();
+        assert_eq!(rg.actions.len(), 2);
+        let pub_act = rg
+            .actions
+            .iter()
+            .find(|a| a.name == "Public.Movie")
+            .unwrap();
+        assert!(pub_act.skipped_reason.is_empty());
+        let hr_act = rg
+            .actions
+            .iter()
+            .find(|a| a.name == "HR.Protected")
+            .unwrap();
+        assert!(hr_act.skipped_reason.contains("protected_tags"));
+
+        // 4. Bandwidth schedule window checks (daytime + overnight wrap)
+        let daytime = BandwidthSchedule {
+            enabled: true,
+            start_hour: 9,
+            start_minute: 0,
+            end_hour: 22,
+            end_minute: 30,
+            days: vec![1, 2, 3, 4, 5],
+            alt_download_limit: 512_000,
+            alt_upload_limit: 128_000,
+        };
+        assert!(automation::is_schedule_active(&daytime, 1, 14, 0));
+        assert!(!automation::is_schedule_active(&daytime, 0, 14, 0));
+        assert!(!automation::is_schedule_active(&daytime, 1, 23, 0));
+        let overnight = BandwidthSchedule {
+            enabled: true,
+            start_hour: 23,
+            start_minute: 0,
+            end_hour: 7,
+            end_minute: 0,
+            days: vec![5], // Friday 23:00 -> Saturday 07:00
+            alt_download_limit: 0,
+            alt_upload_limit: 0,
+        };
+        assert!(automation::is_schedule_active(&overnight, 5, 23, 30));
+        assert!(automation::is_schedule_active(&overnight, 6, 2, 15));
+        assert!(!automation::is_schedule_active(&overnight, 6, 10, 0));
+
+        // 5. Blocklist reload and IP check
+        let bl = mgr.reload_blocklist().await.unwrap();
+        assert_eq!(bl.entries, 2);
+        assert!(mgr.check_blocklist_ip("198.51.100.25"));
+        assert!(mgr.check_blocklist_ip("203.0.113.99"));
+        assert!(!mgr.check_blocklist_ip("8.8.8.8"));
     }
 }

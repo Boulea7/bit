@@ -232,6 +232,7 @@ impl McpServer {
                             state: opt_str(args, "state"),
                             category: opt_str(args, "category"),
                             tag: opt_str(args, "tag"),
+                            tracker: opt_str(args, "tracker"),
                             query: opt_str(args, "query"),
                             sort: opt_str(args, "sort"),
                             reverse: opt_bool(args, "reverse").unwrap_or(false),
@@ -845,6 +846,42 @@ impl McpServer {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
+            "bit_manage_automation" => {
+                let action = req_str(args, "action")?.to_ascii_lowercase();
+                match action.as_str() {
+                    "watch_scan" => Ok(serde_json::to_value(
+                        self.mgr.scan_watch_folders(true).await,
+                    )?),
+                    "schedule_sync" => Ok(serde_json::to_value(
+                        self.mgr.evaluate_bandwidth_schedule().await?,
+                    )?),
+                    "ratio_run" => {
+                        let dry = opt_bool(args, "dry_run").unwrap_or(true);
+                        Ok(serde_json::to_value(
+                            self.mgr.evaluate_ratio_groups(dry).await?,
+                        )?)
+                    }
+                    "blocklist_status" => Ok(serde_json::to_value(self.mgr.blocklist_status())?),
+                    "blocklist_reload" => {
+                        Ok(serde_json::to_value(self.mgr.reload_blocklist().await?)?)
+                    }
+                    "blocklist_check" => {
+                        let ip = req_str(args, "ip")?;
+                        Ok(json!({ "ip": ip, "blocked": self.mgr.check_blocklist_ip(&ip) }))
+                    }
+                    "apply_preset" => {
+                        let preset = req_str(args, "preset")?;
+                        let applied = self
+                            .mgr
+                            .apply_preset(opt_str(args, "profile").as_deref(), &preset)
+                            .await?;
+                        Ok(json!({ "ok": true, "preset": preset, "applied": applied }))
+                    }
+                    other => Err(BitError::invalid_input(format!(
+                        "unknown automation action: {other}"
+                    ))),
+                }
+            }
             other => Err(BitError::invalid_input(format!(
                 "unknown MCP tool: {other}"
             ))),
@@ -966,7 +1003,7 @@ fn tool_definitions() -> Value {
     json!([
         { "name": "bit_status", "description": "Get global transfer speeds, active counts, and profile health.", "inputSchema": { "type": "object", "properties": { "profile": { "type": "string" } } }, "annotations": { "readOnlyHint": true } },
         { "name": "bit_profiles", "description": "List configured backends, 1:1 capabilities, PT whitelist flags, and routing rules.", "inputSchema": { "type": "object", "properties": { "ping": { "type": "boolean" } } }, "annotations": { "readOnlyHint": true } },
-        { "name": "bit_list_torrents", "description": "List torrents from one or all profiles with filters, sorting, pagination, and compact mode.", "inputSchema": { "type": "object", "properties": { "profile": { "type": "string" }, "state": { "type": "string" }, "category": { "type": "string" }, "tag": { "type": "string" }, "query": { "type": "string" }, "sort": { "type": "string" }, "reverse": { "type": "boolean" }, "limit": { "type": "integer" }, "offset": { "type": "integer" }, "compact": { "type": "boolean" } } }, "annotations": { "readOnlyHint": true } },
+        { "name": "bit_list_torrents", "description": "List torrents from one or all profiles with filters (state, category, tag, tracker), sorting, pagination, and compact mode.", "inputSchema": { "type": "object", "properties": { "profile": { "type": "string" }, "state": { "type": "string" }, "category": { "type": "string" }, "tag": { "type": "string" }, "tracker": { "type": "string" }, "query": { "type": "string" }, "sort": { "type": "string" }, "reverse": { "type": "boolean" }, "limit": { "type": "integer" }, "offset": { "type": "integer" }, "compact": { "type": "boolean" } } }, "annotations": { "readOnlyHint": true } },
         { "name": "bit_inspect_torrent", "description": "Inspect one torrent plus optional properties, files, trackers, peers, pieces, webseeds, and stream_url.", "inputSchema": { "type": "object", "properties": { "hash": { "type": "string" }, "profile": { "type": "string" }, "include": { "type": "array", "items": { "type": "string" } } }, "required": ["hash"] }, "annotations": { "readOnlyHint": true } },
         { "name": "bit_add_torrent", "description": "Add torrent from magnet, URL, local path, base64, or opaque search_result_id with smart PT/BD routing.", "inputSchema": { "type": "object", "properties": { "source": { "type": "string" }, "search_result_id": { "type": "string" }, "torrent_base64": { "type": "string" }, "profile": { "type": "string" }, "save_path": { "type": "string" }, "category": { "type": "string" }, "tags": { "type": "array", "items": { "type": "string" } }, "paused": { "type": "boolean" }, "sequential": { "type": "boolean" }, "first_last_prio": { "type": "boolean" }, "skip_checking": { "type": "boolean" }, "auto_tmm": { "type": "boolean" }, "content_layout": { "type": "string" }, "download_limit": { "type": "integer" }, "upload_limit": { "type": "integer" }, "ratio_limit": { "type": "number" }, "seeding_time_limit": { "type": "integer" }, "rename": { "type": "string" }, "allow_private_native": { "type": "boolean" } } } },
         { "name": "bit_control_torrents", "description": "Batch control: start, stop, recheck, reannounce, queue_top/up/down/bottom, set_flags.", "inputSchema": { "type": "object", "properties": { "action": { "type": "string" }, "hashes": { "type": "array", "items": { "type": "string" } }, "profile": { "type": "string" }, "sequential": { "type": "boolean" }, "first_last_prio": { "type": "boolean" }, "force_start": { "type": "boolean" }, "super_seeding": { "type": "boolean" }, "auto_tmm": { "type": "boolean" } }, "required": ["action", "hashes"] }, "annotations": { "idempotentHint": true } },
@@ -981,7 +1018,8 @@ fn tool_definitions() -> Value {
         { "name": "bit_create_torrent", "description": "Create PT/BD-compliant .torrent with automatic piece-size ladder and junk stripping.", "inputSchema": { "type": "object", "properties": { "input_path": { "type": "string" }, "output_path": { "type": "string" }, "trackers": { "type": "array", "items": { "type": "string" } }, "private": { "type": "boolean" }, "source": { "type": "string" }, "comment": { "type": "string" }, "piece_length": { "type": "integer" } }, "required": ["input_path", "output_path"] } },
         { "name": "bit_plan_cross_seed", "description": "Plan safe hardlink cross-seeding across completed torrents.", "inputSchema": { "type": "object", "properties": { "profile": { "type": "string" } } }, "annotations": { "readOnlyHint": true } },
         { "name": "bit_pt_whitelist", "description": "Query the curated PT/BD client compliance reference database.", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } }, "annotations": { "readOnlyHint": true } },
-        { "name": "bit_wait_progress", "description": "Wait efficiently for a torrent to reach target_progress up to timeout_sec (max 60s).", "inputSchema": { "type": "object", "properties": { "hash": { "type": "string" }, "profile": { "type": "string" }, "target_progress": { "type": "number" }, "timeout_sec": { "type": "integer" } }, "required": ["hash"] }, "annotations": { "readOnlyHint": true } }
+        { "name": "bit_wait_progress", "description": "Wait efficiently for a torrent to reach target_progress up to timeout_sec (max 60s).", "inputSchema": { "type": "object", "properties": { "hash": { "type": "string" }, "profile": { "type": "string" }, "target_progress": { "type": "number" }, "timeout_sec": { "type": "integer" } }, "required": ["hash"] }, "annotations": { "readOnlyHint": true } },
+        { "name": "bit_manage_automation", "description": "Trigger or inspect multi-client automation: watch_scan, schedule_sync, ratio_run (supports dry_run), blocklist_status, blocklist_reload, blocklist_check, apply_preset (balanced/seedbox_racing/nas_archival/public_streaming).", "inputSchema": { "type": "object", "properties": { "action": { "type": "string" }, "profile": { "type": "string" }, "dry_run": { "type": "boolean" }, "ip": { "type": "string" }, "preset": { "type": "string" } }, "required": ["action"] } }
     ])
 }
 
@@ -1109,7 +1147,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(tools.result.unwrap()["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(tools.result.unwrap()["tools"].as_array().unwrap().len(), 19);
 
         let call = srv
             .handle_request(JsonRpcRequest {

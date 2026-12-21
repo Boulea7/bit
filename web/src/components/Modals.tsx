@@ -20,16 +20,15 @@ export function fileToBase64(file: File): Promise<string> {
 
 interface AddModalProps {
   profiles: ProfileHealth[]
-  initialFile?: { name: string; base64: string } | null
+  initialFiles?: Array<{ name: string; base64: string }>
   onClose: () => void
   onAdded: () => void
   onToast: (msg: string, isErr?: boolean) => void
 }
 
-export function AddTorrentModal({ profiles, initialFile, onClose, onAdded, onToast }: AddModalProps) {
+export function AddTorrentModal({ profiles, initialFiles, onClose, onAdded, onToast }: AddModalProps) {
   const [source, setSource] = useState('')
-  const [torrentBase64, setTorrentBase64] = useState(initialFile?.base64 || '')
-  const [filename, setFilename] = useState(initialFile?.name || '')
+  const [files, setFiles] = useState<Array<{ name: string; base64: string }>>(initialFiles || [])
   const [profile, setProfile] = useState('')
   const [savePath, setSavePath] = useState('')
   const [downloadPath, setDownloadPath] = useState('')
@@ -50,31 +49,35 @@ export function AddTorrentModal({ profiles, initialFile, onClose, onAdded, onToa
   const [submitting, setSubmitting] = useState(false)
 
   useEffect(() => {
-    if (initialFile) {
-      setFilename(initialFile.name)
-      setTorrentBase64(initialFile.base64)
+    if (initialFiles && initialFiles.length > 0) {
+      setFiles(initialFiles)
     }
-  }, [initialFile])
+  }, [initialFiles])
 
   const onFilePick = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (!file) return
-    setFilename(file.name)
-    setTorrentBase64(await fileToBase64(file))
+    const picked = Array.from(e.target.files || [])
+    if (picked.length === 0) return
+    const loaded = await Promise.all(
+      picked.map(async (f) => ({ name: f.name, base64: await fileToBase64(f) })),
+    )
+    setFiles((prev) => [...prev, ...loaded])
   }
 
+  const lines = source
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const totalCount = lines.length + files.length
+
   const submit = async () => {
-    if (!source.trim() && !torrentBase64) {
-      onToast('Provide a Magnet URI, URL, or .torrent file', true)
+    if (totalCount === 0) {
+      onToast('Provide one or more Magnet URIs, URLs, or .torrent files', true)
       return
     }
     setSubmitting(true)
     try {
-      const res = await api.addTorrent({
+      const common = {
         profile: profile || undefined,
-        source: source.trim() || undefined,
-        torrent_base64: torrentBase64 || undefined,
-        filename: filename || undefined,
         save_path: savePath.trim() || undefined,
         download_path: downloadPath.trim() || undefined,
         category: category.trim() || undefined,
@@ -82,7 +85,7 @@ export function AddTorrentModal({ profiles, initialFile, onClose, onAdded, onToa
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean),
-        rename: rename.trim() || undefined,
+        rename: totalCount === 1 ? rename.trim() || undefined : undefined,
         content_layout: contentLayout || undefined,
         paused,
         sequential,
@@ -94,8 +97,30 @@ export function AddTorrentModal({ profiles, initialFile, onClose, onAdded, onToa
         ratio_limit: ratioLimit ? Number(ratioLimit) : undefined,
         seeding_time_limit: seedingTimeLimit ? Number(seedingTimeLimit) : undefined,
         allow_private_native: allowPrivateNative,
-      })
-      onToast(`Added to ${res.profile} (${res.routed_by}): ${res.name || res.hash.slice(0, 10)}`)
+      }
+      const payload =
+        totalCount > 1
+          ? {
+              ...common,
+              sources: lines,
+              torrents_base64: files.map((f) => ({ filename: f.name, data: f.base64 })),
+            }
+          : {
+              ...common,
+              source: lines[0] || undefined,
+              torrent_base64: files[0]?.base64 || undefined,
+              filename: files[0]?.name || undefined,
+            }
+      const res = await api.addTorrent(payload)
+      if (res.batch) {
+        const errCnt = res.errors?.length || 0
+        onToast(
+          `Batch added ${res.added || 0} torrent(s)${errCnt ? ` (${errCnt} failed)` : ''}`,
+          errCnt > 0 && (res.added || 0) === 0,
+        )
+      } else {
+        onToast(`Added to ${res.profile} (${res.routed_by}): ${res.name || (res.hash || '').slice(0, 10)}`)
+      }
       onAdded()
       onClose()
     } catch (e) {
@@ -117,32 +142,50 @@ export function AddTorrentModal({ profiles, initialFile, onClose, onAdded, onToa
 
         <div className="p-5 space-y-4 text-xs max-h-[75vh] overflow-y-auto">
           <div>
-            <label className="block text-zinc-400 mb-1">Magnet URI, HTTP(S) .torrent URL, or Local Path</label>
+            <label className="block text-zinc-400 mb-1">
+              Magnet URIs, HTTP(S) .torrent URLs, or Local Paths (one per line for batch add)
+            </label>
             <textarea
-              rows={2}
+              rows={3}
               value={source}
               onChange={(e) => setSource(e.target.value)}
-              placeholder="magnet:?xt=urn:btih:... or https://..."
+              placeholder={"magnet:?xt=urn:btih:...\nhttps://..."}
               className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 font-mono text-xs focus:outline-none focus:border-emerald-500"
             />
           </div>
 
-          <div className="flex items-center gap-3">
-            <label className="flex items-center gap-2 px-3 py-2 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 hover:border-emerald-500/60 cursor-pointer text-zinc-300">
-              <Upload className="w-4 h-4 text-emerald-400" />
-              <span>{filename || 'Upload or drop .torrent file'}</span>
-              <input type="file" accept=".torrent" onChange={onFilePick} className="hidden" />
-            </label>
-            {filename && (
-              <button
-                onClick={() => {
-                  setFilename('')
-                  setTorrentBase64('')
-                }}
-                className="text-zinc-500 hover:text-zinc-200"
-              >
-                Clear file
-              </button>
+          <div className="space-y-2">
+            <div className="flex items-center gap-3">
+              <label className="flex items-center gap-2 px-3 py-2 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 hover:border-emerald-500/60 cursor-pointer text-zinc-300">
+                <Upload className="w-4 h-4 text-emerald-400" />
+                <span>
+                  {files.length > 0 ? `${files.length} .torrent file(s) queued — add more` : 'Upload or drop .torrent file(s)'}
+                </span>
+                <input type="file" accept=".torrent" multiple onChange={onFilePick} className="hidden" />
+              </label>
+              {files.length > 0 && (
+                <button onClick={() => setFiles([])} className="text-zinc-500 hover:text-zinc-200">
+                  Clear all
+                </button>
+              )}
+            </div>
+            {files.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {files.map((f, idx) => (
+                  <span
+                    key={`${f.name}-${idx}`}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-950 border border-zinc-800 font-mono text-[11px] text-zinc-300"
+                  >
+                    {f.name}
+                    <button
+                      onClick={() => setFiles((prev) => prev.filter((_, i) => i !== idx))}
+                      className="text-zinc-500 hover:text-rose-400"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
             )}
           </div>
 
@@ -303,7 +346,7 @@ export function AddTorrentModal({ profiles, initialFile, onClose, onAdded, onToa
             onClick={submit}
             className="px-4 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white"
           >
-            {submitting ? 'Adding...' : 'Add Torrent'}
+            {submitting ? 'Adding...' : totalCount > 1 ? `Add ${totalCount} Torrents` : 'Add Torrent'}
           </button>
         </div>
       </div>

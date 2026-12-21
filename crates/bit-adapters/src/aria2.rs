@@ -509,14 +509,106 @@ impl Backend for Aria2Client {
 
     async fn get_preferences(&self) -> Result<PreferencesMap> {
         let v = self.call("aria2.getGlobalOption", vec![]).await?;
-        Ok(serde_json::from_value(v).unwrap_or_default())
+        let mut prefs: PreferencesMap = serde_json::from_value(v).unwrap_or_default();
+        // Expose canonical qBittorrent-compatible keys alongside native aria2 options for unified Web UI / presets.
+        if let Some(dir) = prefs.get("dir").cloned() {
+            prefs.entry("save_path".into()).or_insert(dir);
+        }
+        if let Some(dl) = prefs
+            .get("max-overall-download-limit")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            prefs.entry("dl_limit".into()).or_insert(json!(dl));
+        }
+        if let Some(up) = prefs
+            .get("max-overall-upload-limit")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            prefs.entry("up_limit".into()).or_insert(json!(up));
+        }
+        if let Some(con) = prefs
+            .get("max-concurrent-downloads")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            prefs
+                .entry("max_active_downloads".into())
+                .or_insert(json!(con));
+        }
+        Ok(prefs)
     }
     async fn set_preferences(&self, prefs: PreferencesMap) -> Result<()> {
-        self.call(
-            "aria2.changeGlobalOption",
-            vec![serde_json::to_value(prefs)?],
-        )
-        .await?;
+        let mut opts = serde_json::Map::new();
+        for (k, v) in prefs {
+            match k.as_str() {
+                "save_path" => {
+                    if let Some(s) = v.as_str()
+                        && !s.is_empty()
+                    {
+                        opts.insert("dir".into(), json!(s));
+                    }
+                }
+                "dl_limit" => {
+                    if let Some(n) = v.as_i64() {
+                        opts.insert(
+                            "max-overall-download-limit".into(),
+                            json!(n.max(0).to_string()),
+                        );
+                    }
+                }
+                "up_limit" => {
+                    if let Some(n) = v.as_i64() {
+                        opts.insert(
+                            "max-overall-upload-limit".into(),
+                            json!(n.max(0).to_string()),
+                        );
+                    }
+                }
+                "max_active_downloads" => {
+                    if let Some(n) = v.as_i64()
+                        && n > 0
+                    {
+                        opts.insert("max-concurrent-downloads".into(), json!(n.to_string()));
+                    }
+                }
+                "max_connec_per_torrent" => {
+                    if let Some(n) = v.as_i64()
+                        && n > 0
+                    {
+                        opts.insert("bt-max-peers".into(), json!(n.to_string()));
+                    }
+                }
+                "dht"
+                | "pex"
+                | "lsd"
+                | "preallocate_all"
+                | "alt_dl_limit"
+                | "alt_up_limit"
+                | "temp_path"
+                | "auto_tmm_enabled"
+                | "listen_port"
+                | "max_active_uploads"
+                | "max_active_torrents"
+                | "max_connec"
+                | "max_uploads"
+                | "max_uploads_per_torrent" => {
+                    // Ignore non-aria2 runtime keys cleanly so cross-backend presets succeed.
+                }
+                _ => {
+                    let s = match v {
+                        Value::String(s) => s,
+                        other => other.to_string(),
+                    };
+                    opts.insert(k, Value::String(s));
+                }
+            }
+        }
+        if !opts.is_empty() {
+            self.call("aria2.changeGlobalOption", vec![Value::Object(opts)])
+                .await?;
+        }
         Ok(())
     }
 }
@@ -530,7 +622,12 @@ fn parse_u64(v: Option<&Value>) -> u64 {
 }
 
 fn convert_aria2(profile: &str, st: &Value) -> Torrent {
-    let total = parse_u64(st.get("totalLength"));
+    let mut total = parse_u64(st.get("totalLength"));
+    if total == 0
+        && let Some(files) = st.get("files").and_then(|v| v.as_array())
+    {
+        total = files.iter().map(|f| parse_u64(f.get("length"))).sum();
+    }
     let done = parse_u64(st.get("completedLength"));
     let up = parse_u64(st.get("uploadLength"));
     let raw_state = st

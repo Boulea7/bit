@@ -11,7 +11,7 @@
 - **內建引擎** — 執行 `bit serve` 即可使用 librqbit 9.1.0。支援續傳、動態限速、檢視分片及 HTTP 206 影音串流。
 - **現有用戶端** — 為每個連線建立獨立設定。
 
-  qBittorrent (v4/v5) · Transmission · Deluge · rTorrent · rqbit · aria2
+  qBittorrent (v4/v5) · Transmission · Deluge · rTorrent · BiglyBT · rqbit · aria2
 
 ## 首次執行
 
@@ -58,7 +58,7 @@ bit rm HASH --delete-files --dry-run
 
 ## 自動化介面
 
-網頁可管理標籤、分類、RSS 規則及索引器，也能檢視檔案、連線節點與 Tracker。各用戶端支援的操作不同。串接 qBittorrent 工具前請確認所需的 API。
+網頁可管理標籤、分類、Tracker 網域篩選、監控資料夾、時段限速、分享率組、事件鉤子、IP 封鎖清單、RSS 規則、調校預設與索引器，也能檢視檔案、連線節點與 Tracker。各用戶端支援的操作不同。串接 qBittorrent 或 Transmission 工具前請確認所需的 API。
 
 | HTTP | URL |
 | --- | --- |
@@ -66,6 +66,7 @@ bit rm HASH --delete-files --dry-run
 | SSE | `/api/v1/events` |
 | Range | `/api/v1/stream/native/<hash>/<file_idx>` |
 | qBittorrent WebAPI v2 | `/api/v2/app/webapiVersion` |
+| Transmission RPC v17 | `/transmission/rpc` |
 | MCP (Streamable HTTP) | `http://127.0.0.1:19090/mcp` |
 
 使用 [MCP 用戶端範例](examples/mcp-client-config.json)時，請將執行檔與 `BIT_CONFIG` 改為絕對路徑。標準輸入輸出模式使用 `bit mcp --transport stdio`，存取內建引擎時仍須讓 `bit serve` 持續執行。將 `bit_search` 回傳的 `search_result_id` 傳給 `bit_add_torrent`，避免將私人下載連結傳給模型。

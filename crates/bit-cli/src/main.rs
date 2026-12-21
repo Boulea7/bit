@@ -229,6 +229,7 @@ async fn run(cli: Cli, out: &OutputOpts) -> Result<()> {
                         state: args.state,
                         category: args.category,
                         tag: args.tag,
+                        tracker: args.tracker,
                         query: args.query,
                         sort: args.sort,
                         reverse: args.reverse,
@@ -1039,6 +1040,7 @@ async fn run(cli: Cli, out: &OutputOpts) -> Result<()> {
             }
         }
         Commands::Rss(args) => handle_rss(mgr, prof, args, out).await,
+        Commands::Auto(args) => handle_auto(mgr, prof, args, out).await,
         Commands::CrossSeed(args) => match args.action {
             CrossSeedCmd::Plan => {
                 let plan = mgr.plan_cross_seed(prof).await?;
@@ -1175,6 +1177,47 @@ async fn handle_serve(
         }
     });
 
+    // Load configured IP blocklist once on startup if configured.
+    if cfg.blocklist.enabled
+        && (!cfg.blocklist.file_path.is_empty() || !cfg.blocklist.url.is_empty())
+    {
+        let _ = mgr.reload_blocklist().await;
+    }
+
+    // Background watch folder scanner (every 10s when watch folders are configured).
+    let wf_mgr = mgr.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            ticker.tick().await;
+            if !wf_mgr.config().watch_folders.is_empty() {
+                let _ = wf_mgr.scan_watch_folders(false).await;
+            }
+        }
+    });
+
+    // Background scheduler: bandwidth turtle-mode schedule, ratio groups, lifecycle hooks, and blocklist peer enforcement.
+    let auto_mgr = mgr.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            ticker.tick().await;
+            let cur = auto_mgr.config();
+            if cur.bandwidth_schedule.enabled {
+                let _ = auto_mgr.evaluate_bandwidth_schedule().await;
+            }
+            if !cur.ratio_groups.is_empty() {
+                let _ = auto_mgr.evaluate_ratio_groups(false).await;
+            }
+            if !cur.hooks.is_empty() {
+                let _ = auto_mgr.poll_lifecycle_hooks().await;
+            }
+            if cur.blocklist.enabled {
+                let _ = auto_mgr.enforce_blocklist_on_peers().await;
+            }
+        }
+    });
+
     let state = AppState {
         mgr: mgr.clone(),
         native,
@@ -1190,6 +1233,7 @@ async fn handle_serve(
     eprintln!("  Web UI:          http://{listen}/");
     eprintln!("  REST API v1:     http://{listen}/api/v1/status");
     eprintln!("  qB WebAPI v2:    http://{listen}/api/v2/app/webapiVersion");
+    eprintln!("  TransmissionRPC: http://{listen}/transmission/rpc");
     eprintln!("  MCP Streamable:  http://{listen}/mcp");
 
     axum::serve(listener, app)
@@ -1334,6 +1378,106 @@ async fn handle_rss(
         RssCmd::RemoteRemoveRule { name } => {
             mgr.backend(prof)?.remove_remote_rss_rule(&name).await?;
             emit_ok(out, "remote_rss_rule_removed", &name)
+        }
+    }
+}
+
+async fn handle_auto(
+    mgr: Arc<RouterManager>,
+    prof: Option<&str>,
+    args: AutoArgs,
+    out: &OutputOpts,
+) -> Result<()> {
+    match args.action {
+        AutoCmd::WatchScan => {
+            let report = mgr.scan_watch_folders(true).await;
+            if out.structured() {
+                emit_value(out, &report)?;
+            } else {
+                println!(
+                    "Scanned {} watch folders: {} added, {} skipped, {} errors",
+                    report.scanned_folders,
+                    report.added.len(),
+                    report.skipped,
+                    report.errors.len()
+                );
+                for item in report.added {
+                    println!(
+                        "  + [{}] {} -> {} ({})",
+                        item.folder, item.file, item.profile, item.action
+                    );
+                }
+                for e in report.errors {
+                    eprintln!("  ! {e}");
+                }
+            }
+            Ok(())
+        }
+        AutoCmd::ScheduleSync => {
+            let rep = mgr.evaluate_bandwidth_schedule().await?;
+            if out.structured() {
+                emit_value(out, &rep)?;
+            } else {
+                println!(
+                    "Schedule enabled={} active_window={} alt_speed={} changed={}",
+                    rep.enabled, rep.active_window, rep.alt_speed_enabled, rep.changed
+                );
+            }
+            Ok(())
+        }
+        AutoCmd::RatioRun { apply } => {
+            let rep = mgr.evaluate_ratio_groups(!apply).await?;
+            if out.structured() {
+                emit_value(out, &rep)?;
+            } else {
+                println!(
+                    "Evaluated {} torrents (dry_run={}): {} actions",
+                    rep.evaluated_torrents,
+                    rep.dry_run,
+                    rep.actions.len()
+                );
+                for a in rep.actions {
+                    println!(
+                        "  [{}] {} ({}) ratio={:.2} action={} applied={} {}",
+                        a.group, a.name, a.profile, a.ratio, a.action, a.applied, a.skipped_reason
+                    );
+                }
+            }
+            Ok(())
+        }
+        AutoCmd::BlocklistReload => {
+            let st = mgr.reload_blocklist().await?;
+            if out.structured() {
+                emit_value(out, &st)?;
+            } else {
+                println!(
+                    "Blocklist reloaded: enabled={} entries={} source={}",
+                    st.enabled, st.entries, st.source
+                );
+            }
+            Ok(())
+        }
+        AutoCmd::BlocklistCheck { ip } => {
+            let _ = mgr.reload_blocklist().await;
+            let blocked = mgr.check_blocklist_ip(&ip);
+            if out.structured() {
+                emit_value(out, &json!({ "ip": ip, "blocked": blocked }))?;
+            } else {
+                println!("{ip}: {}", if blocked { "BLOCKED" } else { "allowed" });
+            }
+            Ok(())
+        }
+        AutoCmd::Preset { name } => {
+            let patch = mgr.apply_preset(prof, &name).await?;
+            if out.structured() {
+                emit_value(out, &json!({ "preset": name, "applied": patch }))?;
+            } else {
+                println!(
+                    "Applied tuning preset \"{name}\" ({} settings)",
+                    patch.len()
+                );
+            }
+            Ok(())
         }
     }
 }

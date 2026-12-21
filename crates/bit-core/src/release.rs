@@ -92,10 +92,56 @@ pub fn parse(title: &str) -> ReleaseInfo {
         }
         .to_string();
 
+    let is_os_or_software_iso = [
+        " UBUNTU ",
+        " DEBIAN ",
+        " FEDORA ",
+        " LINUX ",
+        " WINDOWS ",
+        " WIN10 ",
+        " WIN11 ",
+        " LIVE SERVER ",
+        " DESKTOP ",
+        " AMD64 ",
+        " ARM64 ",
+        " X86 64 ",
+        " PROXMOX ",
+        " ARCHLINUX ",
+        " KALI ",
+        " CENTOS ",
+        " ROCKY ",
+        " ALMA ",
+        " INSTALLER ",
+    ]
+    .iter()
+    .any(|kw| norm.contains(kw));
+    let has_bd_signal = [
+        " BLURAY ",
+        " BLU RAY ",
+        " UHD ",
+        " 2160P ",
+        " 1080P ",
+        " BD25 ",
+        " BD50 ",
+        " BD66 ",
+        " BD100 ",
+        " AVC ",
+        " HEVC ",
+        " TRUEHD ",
+        " ATMOS ",
+        " DTS ",
+        " REMUX ",
+    ]
+    .iter()
+    .any(|kw| norm.contains(kw));
+
     if norm.contains(" BDMV ") {
         info.source = "BDMV".to_string();
         info.is_bdmv = true;
-    } else if norm.contains(" BDISO ") || norm.contains(" BD ISO ") || upper.ends_with(".ISO") {
+    } else if norm.contains(" BDISO ")
+        || norm.contains(" BD ISO ")
+        || (upper.ends_with(".ISO") && !is_os_or_software_iso && has_bd_signal)
+    {
         info.source = "BD-ISO".to_string();
         info.is_bdiso = true;
     } else if norm.contains(" REMUX ") {
@@ -322,5 +368,14 @@ mod tests {
         assert_eq!(ep.source, "WEB-DL");
         assert_eq!(ep.channels, "5.1");
         assert_eq!(ep.group, "FLUX");
+
+        // Linux / OS .iso images must never be misclassified as Blu-ray BD-ISO.
+        let ubuntu = parse("ubuntu-26.04-live-server-arm64+largemem.iso");
+        assert!(!ubuntu.is_bdiso);
+        assert!(ubuntu.source.is_empty());
+
+        let bdiso = parse("Dune.Part.Two.2024.2160p.UHD.BluRay.HEVC.TrueHD.7.1.iso");
+        assert!(bdiso.is_bdiso);
+        assert_eq!(bdiso.source, "BD-ISO");
     }
 }

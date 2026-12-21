@@ -11,7 +11,7 @@ Rust 製の実行ファイルひとつで BitTorrent のダウンロードを管
 - **内蔵エンジン** — `bit serve` で librqbit 9.1.0 が起動します。セッションの保存、高速再開、速度制限の変更、ピースマップの表示、HTTP 206 によるストリーミング再生に対応しています。
 - **既存のクライアント** — 接続先ごとにプロファイルを設定できます。
 
-  qBittorrent (v4/v5) · Transmission · Deluge · rTorrent · rqbit · aria2
+  qBittorrent (v4/v5) · Transmission · Deluge · rTorrent · BiglyBT · rqbit · aria2
 
 ## ビルドと起動
 
@@ -58,7 +58,7 @@ bit rm HASH --delete-files --dry-run
 
 ## 自動化
 
-Web UI ではタグ、カテゴリー、RSS ルール、インデクサーを管理し、ファイル、ピア、トラッカーを確認できます。対応する操作は接続先によって異なります。qBittorrent 用ツールと連携する前に必要な API を確認してください。
+Web UI ではタグ、カテゴリー、トラッカー別フィルター、監視フォルダー、帯域スケジュール、レシオグループ、イベントフック、IP ブロックリスト、RSS ルール、チューニングプリセット、インデクサーを管理し、ファイル、ピア、トラッカーを確認できます。対応する操作は接続先によって異なります。qBittorrent や Transmission 用ツールと連携する前に必要な API を確認してください。
 
 | HTTP | URL |
 | --- | --- |
@@ -66,6 +66,7 @@ Web UI ではタグ、カテゴリー、RSS ルール、インデクサーを管
 | SSE | `/api/v1/events` |
 | Range | `/api/v1/stream/native/<hash>/<file_idx>` |
 | qBittorrent WebAPI v2 | `/api/v2/app/webapiVersion` |
+| Transmission RPC v17 | `/transmission/rpc` |
 | MCP (Streamable HTTP) | `http://127.0.0.1:19090/mcp` |
 
 [MCP クライアントの設定例](examples/mcp-client-config.json)の実行ファイルと `BIT_CONFIG` には絶対パスを指定します。標準入出力を使う場合は `bit mcp --transport stdio` を実行します。内蔵エンジンを使う間は `bit serve` も起動しておきます。非公開のダウンロード URL をモデルに渡さずに済むよう、`bit_search` が返す `search_result_id` を `bit_add_torrent` に渡します。

@@ -185,6 +185,91 @@ export interface RssRule {
   ignore_days: number
 }
 
+export interface WatchFolderConfig {
+  name: string
+  dir: string
+  target_profile?: string
+  save_path?: string
+  category?: string
+  tags?: string[]
+  paused: boolean
+  delete_after_add: boolean
+  enabled: boolean
+}
+
+export interface BandwidthSchedule {
+  enabled: boolean
+  start_hour: number
+  start_minute: number
+  end_hour: number
+  end_minute: number
+  days: number[]
+  alt_download_limit: number
+  alt_upload_limit: number
+}
+
+export interface RatioGroup {
+  name: string
+  enabled: boolean
+  min_ratio: number
+  max_ratio: number
+  min_seeding_minutes: number
+  max_seeding_minutes: number
+  categories?: string[]
+  tags?: string[]
+  tracker_domains?: string[]
+  action: string
+}
+
+export interface EventHook {
+  name: string
+  enabled: boolean
+  event: string
+  webhook_url?: string
+  command?: string
+}
+
+export interface BlocklistConfig {
+  enabled: boolean
+  url?: string
+  file_path?: string
+  auto_update_hours: number
+}
+
+export interface BlocklistStatus {
+  enabled: boolean
+  entries: number
+  updated_at: number
+  source: string
+  url: string
+  file_path: string
+  last_error?: string
+}
+
+export interface WatchScanReport {
+  scanned_folders: number
+  added: Array<{ folder: string; file: string; profile: string; hash: string; name: string; action: string }>
+  skipped: number
+  errors: string[]
+}
+
+export interface RatioGroupReport {
+  dry_run: boolean
+  evaluated_torrents: number
+  actions: Array<{
+    group: string
+    profile: string
+    hash: string
+    name: string
+    ratio: number
+    seeding_minutes: number
+    action: string
+    applied: boolean
+    skipped_reason?: string
+  }>
+  errors: string[]
+}
+
 export interface BitConfig {
   default_profile: string
   profiles: Record<string, ProfileConfig>
@@ -192,6 +277,11 @@ export interface BitConfig {
   indexers: IndexerConfig[]
   rss_feeds: RssFeed[]
   rss_rules: RssRule[]
+  watch_folders: WatchFolderConfig[]
+  bandwidth_schedule: BandwidthSchedule
+  ratio_groups: RatioGroup[]
+  hooks: EventHook[]
+  blocklist: BlocklistConfig
   daemon: {
     listen_addr: string
     state_dir: string

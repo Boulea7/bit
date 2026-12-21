@@ -156,6 +156,9 @@ pub enum Commands {
     /// Manage local and remote RSS feeds and auto-download rules
     Rss(RssArgs),
 
+    /// Run automation engines (watch folders, ratio groups, IP blocklist, tuning presets)
+    Auto(AutoArgs),
+
     /// Inspect, create, or audit .torrent files and BDMV/BD release folders
     Meta(MetaArgs),
 
@@ -189,6 +192,9 @@ pub struct LsArgs {
     /// Filter by tag
     #[arg(long)]
     pub tag: Option<String>,
+    /// Filter by tracker domain (or "trackerless")
+    #[arg(long)]
+    pub tracker: Option<String>,
     /// Substring filter on name or hash
     #[arg(short = 'f', long)]
     pub query: Option<String>,
@@ -733,4 +739,29 @@ pub enum ConfigCmd {
     },
     /// Print resolved config path and redacted configuration
     Show,
+}
+
+#[derive(Debug, Args)]
+pub struct AutoArgs {
+    #[command(subcommand)]
+    pub action: AutoCmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AutoCmd {
+    /// Scan configured watch folders and ingest any .torrent files
+    WatchScan,
+    /// Evaluate bandwidth schedule right now and sync Alt-Speed mode
+    ScheduleSync,
+    /// Evaluate ratio groups across profiles (pass --apply to execute actions)
+    RatioRun {
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Reload IP filter blocklist from configured file/URL
+    BlocklistReload,
+    /// Check whether an IPv4 address is matched by the loaded blocklist
+    BlocklistCheck { ip: String },
+    /// Apply a curated multi-client tuning preset (balanced, seedbox_racing, nas_archival, public_streaming)
+    Preset { name: String },
 }

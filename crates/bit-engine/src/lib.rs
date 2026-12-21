@@ -325,10 +325,39 @@ impl NativeEngine {
         }
         std::fs::create_dir_all(&save_path)?;
 
+        let is_multi_file = meta.as_ref().map(|m| m.file_count > 1).unwrap_or(false);
+        let layout = opts.content_layout.as_deref().unwrap_or("Original");
+        let output_folder = if let Some(m) = &meta
+            && !m.name.is_empty()
+            && !layout.eq_ignore_ascii_case("NoSubfolder")
+            && (is_multi_file || layout.eq_ignore_ascii_case("Subfolder"))
+        {
+            let base = PathBuf::from(&save_path);
+            let already_named = base
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n == m.name)
+                .unwrap_or(false);
+            let target = if already_named {
+                base
+            } else {
+                base.join(&m.name)
+            };
+            std::fs::create_dir_all(&target)?;
+            Some(target.display().to_string())
+        } else if meta.as_ref().map(|m| m.file_count).unwrap_or(0) == 0
+            && Path::new(&save_path) == self.cfg.download_dir.as_path()
+        {
+            // Let librqbit pick default subfolder once magnet metadata resolves.
+            None
+        } else {
+            Some(save_path.clone())
+        };
+
         let add_opts = AddTorrentOptions {
             paused: opts.paused,
             overwrite: true,
-            output_folder: Some(save_path.clone()),
+            output_folder,
             initial_peers,
             ratelimits: LimitsConfig {
                 download_bps: opts
@@ -1099,24 +1128,95 @@ impl Backend for NativeEngine {
 
     async fn add_peers(&self, hashes: &[String], peers: &[String]) -> Result<()> {
         let targets = self.resolve_targets(hashes)?;
-        let mut st = self.state.write().unwrap();
-        for (hash, _) in targets {
-            let entry = st
-                .torrents
-                .entry(hash.clone())
-                .or_insert_with(|| TorrentMetaRecord {
-                    hash,
-                    ..Default::default()
-                });
-            for p in peers {
-                let trimmed = p.trim();
-                if !trimmed.is_empty() && !entry.manual_peers.iter().any(|x| x == trimmed) {
-                    entry.manual_peers.push(trimmed.to_string());
+        let mut parsed_addrs: Vec<SocketAddr> = Vec::new();
+        for p in peers {
+            if let Ok(addr) = p.trim().parse::<SocketAddr>() {
+                parsed_addrs.push(addr);
+            }
+        }
+        let mut saved_peer_lists: Vec<(String, Arc<ManagedTorrent>, Vec<SocketAddr>)> = Vec::new();
+        {
+            let mut st = self.state.write().unwrap();
+            for (hash, handle) in targets {
+                let entry = st
+                    .torrents
+                    .entry(hash.clone())
+                    .or_insert_with(|| TorrentMetaRecord {
+                        hash: hash.clone(),
+                        ..Default::default()
+                    });
+                for p in peers {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() && !entry.manual_peers.iter().any(|x| x == trimmed) {
+                        entry.manual_peers.push(trimmed.to_string());
+                    }
+                }
+                let mut all_addrs: Vec<SocketAddr> = entry
+                    .manual_peers
+                    .iter()
+                    .filter_map(|s| s.parse::<SocketAddr>().ok())
+                    .collect();
+                for a in &parsed_addrs {
+                    if !all_addrs.contains(a) {
+                        all_addrs.push(*a);
+                    }
+                }
+                saved_peer_lists.push((hash, handle, all_addrs));
+            }
+            save_state(&self.state_path, &st);
+        }
+
+        // Actively dial injected peers by re-registering the unfinished torrent handle with
+        // initial_peers while preserving all downloaded data on disk (delete_files=false, overwrite=true).
+        for (hash, handle, all_addrs) in saved_peer_lists {
+            if all_addrs.is_empty() || handle.stats().finished {
+                continue;
+            }
+            if let Ok(raw_bytes) = self.export_torrent(&hash).await {
+                let out_dir = handle.output_folder().display().to_string();
+                let was_paused = matches!(handle.stats().state, TorrentStatsState::Paused);
+                let (dl_lim, up_lim) = {
+                    let st = self.state.read().unwrap();
+                    st.torrents
+                        .get(&hash)
+                        .map(|r| (r.download_limit, r.upload_limit))
+                        .unwrap_or((0, 0))
+                };
+                if self
+                    .session
+                    .delete(TorrentIdOrHash::Id(handle.id()), false)
+                    .await
+                    .is_ok()
+                {
+                    let _ = self
+                        .session
+                        .add_torrent(
+                            AddTorrent::from_bytes(raw_bytes),
+                            Some(AddTorrentOptions {
+                                paused: was_paused,
+                                overwrite: true,
+                                output_folder: Some(out_dir),
+                                initial_peers: Some(all_addrs),
+                                ratelimits: LimitsConfig {
+                                    download_bps: if dl_lim > 0 {
+                                        NonZeroU32::new(dl_lim as u32)
+                                    } else {
+                                        None
+                                    },
+                                    upload_bps: if up_lim > 0 {
+                                        NonZeroU32::new(up_lim as u32)
+                                    } else {
+                                        None
+                                    },
+                                },
+                                ..Default::default()
+                            }),
+                        )
+                        .await;
                 }
             }
         }
-        save_state(&self.state_path, &st);
-        self.append_log("info", &format!("recorded {} manual peer(s)", peers.len()));
+        self.append_log("info", &format!("injected {} manual peer(s)", peers.len()));
         Ok(())
     }
 
@@ -1742,6 +1842,20 @@ fn matches_filter(t: &Torrent, f: &ListFilter) -> bool {
             .contains(&q.to_ascii_lowercase())
     {
         return false;
+    }
+    if let Some(tr) = &f.tracker
+        && !tr.trim().is_empty()
+        && !tr.eq_ignore_ascii_case("all")
+    {
+        let want = tr.trim().to_ascii_lowercase();
+        let raw = t.tracker.trim().to_ascii_lowercase();
+        if want == "trackerless" || want == "none" || want == "dht" {
+            if !raw.is_empty() {
+                return false;
+            }
+        } else if !raw.contains(&want) {
+            return false;
+        }
     }
     if let Some(st) = &f.state {
         let s = st.to_ascii_lowercase();

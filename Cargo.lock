@@ -421,14 +421,18 @@ name = "bit-router"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "axum",
  "bit-adapters",
  "bit-core",
  "bit-discover",
+ "chrono",
  "futures",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
  "url",
 ]
 
@@ -438,6 +442,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "bit-adapters",
  "bit-core",
  "bit-discover",
  "bit-engine",
@@ -445,8 +450,10 @@ dependencies = [
  "bit-router",
  "bytes",
  "futures",
+ "hex 0.4.3",
  "http",
  "mime_guess",
+ "rand 0.9.5",
  "reqwest",
  "rust-embed",
  "serde",

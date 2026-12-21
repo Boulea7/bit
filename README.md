@@ -11,7 +11,7 @@ Manage BitTorrent downloads from a single Rust binary. Drop a torrent into the b
 - **Built-in engine** — Run `bit serve` for librqbit 9.1.0 with session persistence, fast resume, dynamic rate limits, piece maps and HTTP 206 media streaming.
 - **Existing clients** — Use a named profile for each connection.
 
-  qBittorrent (v4/v5) · Transmission · Deluge · rTorrent · rqbit · aria2
+  qBittorrent (v4/v5) · Transmission · Deluge · rTorrent · BiglyBT · rqbit · aria2
 
 ## First run
 
@@ -58,7 +58,7 @@ The default policy blocks recognized private torrents on native, rqbit and aria2
 
 ## Automation
 
-The Web UI manages tags, categories, RSS rules and indexers and lets you inspect files, peers and trackers. Operations vary by backend. Check the endpoints your qBittorrent tools need before integrating them.
+The Web UI manages tags, categories, tracker-domain filters, watch folders, bandwidth schedules, ratio groups, event hooks, IP blocklists, RSS rules, tuning presets and indexers, and lets you inspect files, peers and trackers. Operations vary by backend. Check the endpoints your qBittorrent or Transmission tools need before integrating them.
 
 | HTTP | URL |
 | --- | --- |
@@ -66,6 +66,7 @@ The Web UI manages tags, categories, RSS rules and indexers and lets you inspect
 | SSE | `/api/v1/events` |
 | Range | `/api/v1/stream/native/<hash>/<file_idx>` |
 | qBittorrent WebAPI v2 | `/api/v2/app/webapiVersion` |
+| Transmission RPC v17 | `/transmission/rpc` |
 | MCP (Streamable HTTP) | `http://127.0.0.1:19090/mcp` |
 
 In the [MCP client example](examples/mcp-client-config.json), use absolute paths for the executable and `BIT_CONFIG`. For stdio, run `bit mcp --transport stdio` and keep `bit serve` running for native downloads. Pass the `search_result_id` from `bit_search` to `bit_add_torrent` to keep private download URLs out of model context.

@@ -10,6 +10,7 @@ pub enum BackendKind {
     Transmission,
     Deluge,
     Rtorrent,
+    Biglybt,
     Rqbit,
     Aria2,
 }
@@ -22,6 +23,7 @@ impl BackendKind {
             Self::Transmission => "transmission",
             Self::Deluge => "deluge",
             Self::Rtorrent => "rtorrent",
+            Self::Biglybt => "biglybt",
             Self::Rqbit => "rqbit",
             Self::Aria2 => "aria2",
         }
@@ -410,6 +412,8 @@ pub struct ListFilter {
     pub category: Option<String>,
     #[serde(default)]
     pub tag: Option<String>,
+    #[serde(default)]
+    pub tracker: Option<String>,
     #[serde(default)]
     pub query: Option<String>,
     #[serde(default)]
