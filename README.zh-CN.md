@@ -48,7 +48,7 @@ bit stream HASH 0
 bit rm HASH --delete-files --dry-run
 ```
 
-最后一条只预览删除。检查保种要求及 `hr`、`keep`、`pt-perm` 保护标签。默认情况下，删除文件或受保护任务需显式传入 `--confirm`。
+最后一条只预览删除。检查保种要求及 `hr`、`keep`、`pt-perm` 保护标签。默认情况下，用 `bit rm` 删除文件或受保护的任务需要加 `--confirm`。
 
 ## 配置与私有站点
 
@@ -60,6 +60,8 @@ bit rm HASH --delete-files --dry-run
 
 网页可管理标签、分类、Tracker 域名分组、监控目录、时段限速、分享率组、事件钩子、IP 过滤表、RSS 规则、调优预设和索引器，也能查看文件、对等节点和 Tracker。外部客户端支持的操作各不相同。接入 qBittorrent 或 Transmission 工具前请核对所需接口。
 
+用 `bit auto ratio-run --json` 预览分享率规则，加 `--apply` 执行一次。启用[相应配置](examples/config.example.yaml#L136)后，`bit serve` 每 10 秒扫描监控目录，每 30 秒执行分享率规则。手动运行 `bit auto watch-scan` 会立即导入种子。
+
 | HTTP | URL |
 | --- | --- |
 | REST | `/api/v1/status` |
@@ -68,6 +70,8 @@ bit rm HASH --delete-files --dry-run
 | qBittorrent WebAPI v2 | `/api/v2/app/webapiVersion` |
 | Transmission RPC v17 | `/transmission/rpc` |
 | MCP (Streamable HTTP) | `http://127.0.0.1:19090/mcp` |
+
+qBittorrent 和 Transmission 兼容接口通常查询和控制 `default_profile`，新增任务可能按路由规则分配到其他后端。两个接口都会把删除请求直接交给后端，没有命令行的确认步骤。Transmission 返回 HTTP 409 时，请带上响应中的 `X-Transmission-Session-Id` 请求头重试。
 
 使用 [MCP 客户端示例](examples/mcp-client-config.json)时，把程序和 `BIT_CONFIG` 改为绝对路径。标准输入输出模式运行 `bit mcp --transport stdio`，访问内置引擎仍需保持 `bit serve` 运行。将 `bit_search` 返回的 `search_result_id` 交给 `bit_add_torrent`，避免把私有下载链接发送给模型。
 

@@ -48,7 +48,7 @@ bit stream HASH 0
 bit rm HASH --delete-files --dry-run
 ```
 
-The last command only previews removal. Check seeding obligations and the protected tags `hr`, `keep` and `pt-perm`. By default, removing files or protected jobs requires explicit `--confirm`.
+The last command only previews removal. Check seeding obligations and the protected tags `hr`, `keep` and `pt-perm`. By default, `bit rm` requires `--confirm` to remove files or protected jobs.
 
 ## Profiles and private trackers
 
@@ -60,6 +60,8 @@ The default policy blocks recognized private torrents on native, rqbit and aria2
 
 The Web UI manages tags, categories, tracker-domain filters, watch folders, bandwidth schedules, ratio groups, event hooks, IP blocklists, RSS rules, tuning presets and indexers, and lets you inspect files, peers and trackers. Operations vary by backend. Check the endpoints your qBittorrent or Transmission tools need before integrating them.
 
+Use `bit auto ratio-run --json` to preview ratio rules and add `--apply` to run them once. With the [automation settings](examples/config.example.yaml#L136) enabled, `bit serve` scans watch folders every 10 seconds and applies ratio rules every 30 seconds. `bit auto watch-scan` imports torrents immediately.
+
 | HTTP | URL |
 | --- | --- |
 | REST | `/api/v1/status` |
@@ -68,6 +70,8 @@ The Web UI manages tags, categories, tracker-domain filters, watch folders, band
 | qBittorrent WebAPI v2 | `/api/v2/app/webapiVersion` |
 | Transmission RPC v17 | `/transmission/rpc` |
 | MCP (Streamable HTTP) | `http://127.0.0.1:19090/mcp` |
+
+The qBittorrent and Transmission APIs normally query and control `default_profile`. Routing rules can send new downloads to a different backend. Both APIs pass deletion requests to the backend without the CLI confirmation step. If Transmission returns HTTP 409, retry with the response’s `X-Transmission-Session-Id` header.
 
 In the [MCP client example](examples/mcp-client-config.json), use absolute paths for the executable and `BIT_CONFIG`. For stdio, run `bit mcp --transport stdio` and keep `bit serve` running for native downloads. Pass the `search_result_id` from `bit_search` to `bit_add_torrent` to keep private download URLs out of model context.
 

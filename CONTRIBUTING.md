@@ -7,7 +7,8 @@ Follow a request from the interface through the router to a backend.
 | Area | Entry points |
 | --- | --- |
 | Commands, flags, structured output | [CLI](crates/bit-cli/src/commands.rs) · [dispatch](crates/bit-cli/src/main.rs) · [output](crates/bit-cli/src/output.rs) |
-| Browser and HTTP | [React UI](web/src/App.tsx) · [API client](web/src/api.ts) · [Axum routes](crates/bit-server/src/lib.rs) · [qBittorrent compatibility](crates/bit-server/src/qb_compat.rs) |
+| Browser and HTTP | [React UI](web/src/App.tsx) · [API client](web/src/api.ts) · [Axum routes](crates/bit-server/src/lib.rs) · [qBittorrent](crates/bit-server/src/qb_compat.rs) · [Transmission](crates/bit-server/src/tr_compat.rs) |
+| Watch folders, ratio rules and schedules | [Automation UI](web/src/components/AutomationView.tsx) · [rule evaluation](crates/bit-router/src/automation.rs) |
 | MCP tools, resources and prompts | [MCP server](crates/bit-mcp/src/lib.rs) · [integration guide](docs/guides/mcp-integration.md) |
 | Routing, backend capabilities and persistence | [Router](crates/bit-router/src/lib.rs) · [Backend trait](crates/bit-core/src/backend.rs) · [adapters](crates/bit-adapters/src/) · [native engine](crates/bit-engine/src/lib.rs) |
 | Search, feeds and tracker policy | [Discovery](crates/bit-discover/src/) · [PT guard](crates/bit-core/src/ptguard.rs) · [redaction](crates/bit-core/src/redact.rs) |
@@ -22,7 +23,7 @@ make check
 cargo build -p bit-cli
 ```
 
-Build the frontend first on a fresh checkout and after UI changes. Rust embeds the assets from `web/dist`. The [Makefile](Makefile) runs formatting checks, Clippy with warnings denied and the workspace tests through `make check`. For a focused run, use a package name such as `cargo test -p bit-router`. For a manual smoke test, follow [First run](README.md#first-run) and verify both HTTP health and profile reachability.
+Build the frontend first on a fresh checkout and after UI changes. Rust embeds the assets from `web/dist`. The [Makefile](Makefile) runs formatting checks, Clippy with warnings denied and the workspace tests through `make check`. For focused checks, run `cargo test -p bit-router automation_watch_folder` for imports or `cargo test -p bit-server serves_embedded_web_ui` for the UI and compatibility APIs. For a manual smoke test, follow [First run](README.md#first-run) and verify both HTTP health and profile reachability.
 
 ## Prepare a pull request
 

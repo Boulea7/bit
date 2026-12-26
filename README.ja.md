@@ -48,7 +48,7 @@ bit stream HASH 0
 bit rm HASH --delete-files --dry-run
 ```
 
-最後のコマンドは削除対象の確認のみです。シード義務と保護タグ `hr`、`keep`、`pt-perm` を確認してください。初期設定ではファイルや保護対象の削除に `--confirm` の明示が必要です。
+最後のコマンドは削除対象の確認のみです。シード義務と保護タグ `hr`、`keep`、`pt-perm` を確認してください。既定では、`bit rm` でファイルや保護対象を削除するには `--confirm` が必要です。
 
 ## プロファイルとプライベートトラッカー
 
@@ -60,6 +60,8 @@ bit rm HASH --delete-files --dry-run
 
 Web UI ではタグ、カテゴリー、トラッカー別フィルター、監視フォルダー、帯域スケジュール、レシオグループ、イベントフック、IP ブロックリスト、RSS ルール、チューニングプリセット、インデクサーを管理し、ファイル、ピア、トラッカーを確認できます。対応する操作は接続先によって異なります。qBittorrent や Transmission 用ツールと連携する前に必要な API を確認してください。
 
+`bit auto ratio-run --json` で共有比率ルールの適用結果をプレビューできます。`--apply` を付けると一度だけ実行します。[該当の設定](examples/config.example.yaml#L136)を有効にすると、`bit serve` は 10 秒ごとに監視フォルダーをスキャンし、30 秒ごとに共有比率ルールを適用します。`bit auto watch-scan` はその場でトレントを取り込みます。
+
 | HTTP | URL |
 | --- | --- |
 | REST | `/api/v1/status` |
@@ -68,6 +70,8 @@ Web UI ではタグ、カテゴリー、トラッカー別フィルター、監�
 | qBittorrent WebAPI v2 | `/api/v2/app/webapiVersion` |
 | Transmission RPC v17 | `/transmission/rpc` |
 | MCP (Streamable HTTP) | `http://127.0.0.1:19090/mcp` |
+
+qBittorrent と Transmission の互換 API では、通常は `default_profile` が照会と操作の対象です。新しいダウンロードはルールに従って別の接続先に振り分けられることがあります。どちらの API も CLI の確認手順を経ずに削除要求を送ります。Transmission が HTTP 409 を返したら、応答の `X-Transmission-Session-Id` ヘッダーを付けて再試行してください。
 
 [MCP クライアントの設定例](examples/mcp-client-config.json)の実行ファイルと `BIT_CONFIG` には絶対パスを指定します。標準入出力を使う場合は `bit mcp --transport stdio` を実行します。内蔵エンジンを使う間は `bit serve` も起動しておきます。非公開のダウンロード URL をモデルに渡さずに済むよう、`bit_search` が返す `search_result_id` を `bit_add_torrent` に渡します。
 
